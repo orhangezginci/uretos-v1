@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import threading
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +32,8 @@ RABBITMQ_URL = os.environ.get("RABBITMQ_URL", "amqp://uretos:uretos_dev_pass@rab
 EXCHANGE = "uretos.events"
 STATUS_EVENT = "uretos.machine.event.status_changed"
 TELEMETRY_EVENT = "uretos.machine.event.telemetry"
+TELEMETRY_QUERY = "uretos.timescale.query.telemetry"
+STATUS_QUERY = "uretos.timescale.query.history"
 
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway-api:8080").rstrip("/")
 MAX_MACHINES_PER_BOX = int(os.environ.get("MAX_MACHINES_PER_BOX", "5"))
@@ -127,9 +130,12 @@ def handle_telemetry_event(envelope: dict) -> None:
     data = envelope.get("data") or {}
     tenant_id = envelope.get("tenantid") or data.get("tenant_id")
     machine_id = data.get("machine_id")
-    telemetry = data.get("telemetry") or data
+    incoming = data.get("telemetry") or data
     if tenant_id and machine_id:
-        telemetry_cache.set(tenant_id, machine_id, telemetry)
+        existing = telemetry_cache.get(tenant_id, machine_id)
+        merged = dict(existing["telemetry"]) if existing and existing.get("telemetry") else {}
+        merged.update(incoming)
+        telemetry_cache.set(tenant_id, machine_id, merged)
         broadcast_event(
             "telemetry_update",
             {
@@ -171,6 +177,108 @@ def _consume_events(stop: threading.Event) -> None:
         except Exception as exc:
             log.warning("BFF Event-Consumer Verbindung verloren (%s) - Reconnect in 5s", exc)
             stop.wait(5)
+
+
+def query_telemetry_rpc(tenant_id: str, machine_id: str, limit: int = 50) -> dict:
+    """Fragt die Telemetrie-Historie vom timescale-query-service via Direct-Reply-To RPC ab."""
+    correlation_id = str(uuid.uuid4())
+    connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
+    channel = connection.channel()
+    channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
+
+    result_queue = channel.queue_declare(queue="", exclusive=True)
+    callback_queue = result_queue.method.queue
+
+    envelope_out = {
+        "specversion": "1.0",
+        "id": str(uuid.uuid4()),
+        "source": "uretos/services/shopfloor-bff-api",
+        "type": TELEMETRY_QUERY,
+        "datacontenttype": "application/json",
+        "time": datetime.now(timezone.utc).isoformat(),
+        "correlationid": correlation_id,
+        "messagetype": "query",
+        "tenantid": tenant_id,
+        "data": {"tenant_id": tenant_id, "machine_id": machine_id, "limit": limit},
+    }
+
+    result_holder = {}
+
+    def on_response(ch, method, properties, body):
+        if properties.correlation_id == correlation_id:
+            result_holder["envelope"] = json.loads(body)
+            ch.stop_consuming()
+
+    channel.basic_consume(queue=callback_queue, on_message_callback=on_response, auto_ack=True)
+    channel.basic_publish(
+        exchange=EXCHANGE,
+        routing_key=TELEMETRY_QUERY,
+        properties=pika.BasicProperties(
+            reply_to=callback_queue,
+            correlation_id=correlation_id,
+            content_type="application/json",
+        ),
+        body=json.dumps(envelope_out).encode("utf-8"),
+    )
+
+    connection.process_data_events(time_limit=30)
+    connection.close()
+
+    envelope = result_holder.get("envelope")
+    if not envelope:
+        return {"history": [], "error_code": "timeout", "error": "Query timed out"}
+    return envelope.get("data", {"history": []})
+
+
+def query_status_rpc(tenant_id: str, machine_id: str, limit: int = 100) -> dict:
+    """Fragt die Status-Historie vom timescale-query-service via Direct-Reply-To RPC ab."""
+    correlation_id = str(uuid.uuid4())
+    connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
+    channel = connection.channel()
+    channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
+
+    result_queue = channel.queue_declare(queue="", exclusive=True)
+    callback_queue = result_queue.method.queue
+
+    envelope_out = {
+        "specversion": "1.0",
+        "id": str(uuid.uuid4()),
+        "source": "uretos/services/shopfloor-bff-api",
+        "type": STATUS_QUERY,
+        "datacontenttype": "application/json",
+        "time": datetime.now(timezone.utc).isoformat(),
+        "correlationid": correlation_id,
+        "messagetype": "query",
+        "tenantid": tenant_id,
+        "data": {"tenant_id": tenant_id, "machine_id": machine_id, "limit": limit},
+    }
+
+    result_holder = {}
+
+    def on_response(ch, method, properties, body):
+        if properties.correlation_id == correlation_id:
+            result_holder["envelope"] = json.loads(body)
+            ch.stop_consuming()
+
+    channel.basic_consume(queue=callback_queue, on_message_callback=on_response, auto_ack=True)
+    channel.basic_publish(
+        exchange=EXCHANGE,
+        routing_key=STATUS_QUERY,
+        properties=pika.BasicProperties(
+            reply_to=callback_queue,
+            correlation_id=correlation_id,
+            content_type="application/json",
+        ),
+        body=json.dumps(envelope_out).encode("utf-8"),
+    )
+
+    connection.process_data_events(time_limit=30)
+    connection.close()
+
+    envelope = result_holder.get("envelope")
+    if not envelope:
+        return {"history": [], "error_code": "timeout", "error": "Query timed out"}
+    return envelope.get("data", {"history": []})
 
 
 # -----------------------------------------------------------------------------
@@ -367,6 +475,48 @@ async def shopfloor_overview(tenant_id: str):
         log.warning("Overview für '%s' fehlgeschlagen: %s", tenant_id, exc.detail)
         raise HTTPException(status_code=404 if exc.status == 404 else 502, detail=exc.detail)
     return build_overview(tenant_id, boxes, machines, box_status, status_cache, telemetry_cache)
+
+
+def compute_field_distribution(history: list[dict], field: str) -> dict:
+    """Berechnet eine Wertverteilung (Count pro einzigartigem Wert) aus einer
+    Telemetrie-Historie für ein bestimmtes Feld. Liefert { wert: anzahl }."""
+    distribution: dict[str, int] = {}
+    for entry in history or []:
+        value = entry.get(field)
+        if value is None:
+            continue
+        key = str(value)
+        distribution[key] = distribution.get(key, 0) + 1
+    return distribution
+
+
+@app.get("/api/v1/shopfloor/machines/{machine_id}/telemetry")
+async def shopfloor_machine_telemetry(machine_id: str, tenant_id: str, limit: int = 50):
+    """Liefert die Telemetrie-Historie einer Maschine aus der TimescaleDB."""
+    if not TENANT_RE.match(tenant_id):
+        raise HTTPException(status_code=400, detail="Ungültige tenant_id")
+    try:
+        result = await asyncio.to_thread(query_telemetry_rpc, tenant_id, machine_id, limit)
+    except Exception as exc:
+        log.warning("Telemetrie-Abfrage für '%s'/'%s' fehlgeschlagen: %s", tenant_id, machine_id, exc)
+        raise HTTPException(status_code=502, detail=str(exc))
+    history = result.get("history", []) if isinstance(result, dict) else []
+    result["item_state_distribution"] = compute_field_distribution(history, "machinery_item_state")
+    result["op_mode_distribution"] = compute_field_distribution(history, "machinery_operation_mode")
+    return result
+
+
+@app.get("/api/v1/shopfloor/machines/{machine_id}/status")
+async def shopfloor_machine_status(machine_id: str, tenant_id: str, limit: int = 100):
+    """Liefert die Status-Historie einer Maschine aus der TimescaleDB."""
+    if not TENANT_RE.match(tenant_id):
+        raise HTTPException(status_code=400, detail="Ungültige tenant_id")
+    try:
+        result = await asyncio.to_thread(query_status_rpc, tenant_id, machine_id, limit)
+    except Exception as exc:
+        log.warning("Status-Abfrage für '%s'/'%s' fehlgeschlagen: %s", tenant_id, machine_id, exc)
+        raise HTTPException(status_code=502, detail=str(exc))
+    return result
 
 
 @app.get("/api/v1/shopfloor/stream")

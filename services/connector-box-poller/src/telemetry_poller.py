@@ -341,6 +341,8 @@ def send_telemetry(
     power_on_hours: float | None = None,
     machinery_item_state: str | None = None,
     machinery_operation_mode: str | None = None,
+    status: str | None = None,
+    error_code: str | None = None,
 ) -> None:
     telemetry_data: dict[str, object] = {
         "temperature": float(temp_val),
@@ -357,6 +359,10 @@ def send_telemetry(
         telemetry_data["machinery_item_state"] = machinery_item_state
     if machinery_operation_mode:
         telemetry_data["machinery_operation_mode"] = machinery_operation_mode
+    if status:
+        telemetry_data["status"] = status
+    if error_code:
+        telemetry_data["error_code"] = error_code
 
     payload = {
         "tenant_id": tenant_id,
@@ -401,6 +407,8 @@ def send_status_update(
 
 async def poll_loop(tenant_id: str, box_id: str, machine_id: str, opc_endpoint: str):
     last_reported_status_key: tuple[str, str | None] | None = None
+    last_reported_item_state: str | None = None
+    last_reported_op_mode: str | None = None
 
     while True:
         client = Client(url=opc_endpoint)
@@ -487,6 +495,15 @@ async def poll_loop(tenant_id: str, box_id: str, machine_id: str, opc_endpoint: 
                             str(raw_op_mode).strip() if raw_op_mode is not None else None
                         )
 
+                        # ItemState / OpMode immer mitliefern (wie Status), damit
+                        # der Live-Cache und die Historie nie überschrieben werden mit null.
+                        send_item_state = machinery_item_state
+                        send_op_mode = machinery_operation_mode
+                        if machinery_item_state != last_reported_item_state:
+                            last_reported_item_state = machinery_item_state
+                        if machinery_operation_mode != last_reported_op_mode:
+                            last_reported_op_mode = machinery_operation_mode
+
                         # 1. Messwerte an /v1/telemetry senden
                         send_telemetry(
                             tenant_id,
@@ -497,8 +514,10 @@ async def poll_loop(tenant_id: str, box_id: str, machine_id: str, opc_endpoint: 
                             spindle_rotating=spindle_rotating,
                             operation_hours=op_hours,
                             power_on_hours=pwr_hours,
-                            machinery_item_state=machinery_item_state or None,
-                            machinery_operation_mode=machinery_operation_mode or None,
+                            machinery_item_state=send_item_state,
+                            machinery_operation_mode=send_op_mode,
+                            status=mapped_status,
+                            error_code=error_code,
                         )
 
                         # 2. Statuswechsel nur bei Änderung an PATCH /v1/machines/<id>/status melden
