@@ -1,0 +1,122 @@
+"""
+Database access for crew-command-service.
+
+Two databases are involved:
+
+- system-postgres (READ ONLY usage here): resolves tenant_id -> connection info via `tenants`.
+- tenant-postgres (one instance per tenant): the `crew_members` table lives here.
+  Engines are created lazily per tenant and cached.
+
+Engine cache:
+  If a tenant is re-provisioned, the cached engine holds stale credentials.
+  run_in_tenant() drops it on an OperationalError and retries exactly once.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from typing import Callable, TypeVar
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL, Engine
+from sqlalchemy.exc import OperationalError
+
+from models import CrewMemberModel
+
+log = logging.getLogger("crew-command-service.db")
+
+SYSTEM_DB_URL = os.environ.get(
+    "SYSTEM_DB_URL",
+    "postgresql+psycopg://uretos_system:uretos_system_dev_pass@system-postgres:5432/uretos_system",
+)
+
+# A freshly provisioned tenant-postgres container may not accept connections yet.
+SCHEMA_RETRY_ATTEMPTS = int(os.environ.get("TENANT_DB_RETRY_ATTEMPTS", "6"))
+SCHEMA_RETRY_DELAY_SECONDS = float(os.environ.get("TENANT_DB_RETRY_DELAY_SECONDS", "2"))
+
+_system_engine = create_engine(SYSTEM_DB_URL, pool_pre_ping=True)
+_tenant_engines: dict[str, Engine] = {}
+
+T = TypeVar("T")
+
+
+class TenantNotFound(RuntimeError):
+    pass
+
+
+def init_db() -> None:
+    """Only verifies that the system registry is reachable. Tenant tables are created on first use."""
+    with _system_engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+
+
+def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:
+    for attempt in range(1, SCHEMA_RETRY_ATTEMPTS + 1):
+        try:
+            CrewMemberModel.__table__.create(bind=engine, checkfirst=True)
+            return
+        except OperationalError:
+            if attempt == SCHEMA_RETRY_ATTEMPTS:
+                raise
+            log.warning(
+                "Tenant DB of '%s' not ready (attempt %d/%d), retrying...",
+                tenant_id, attempt, SCHEMA_RETRY_ATTEMPTS,
+            )
+            time.sleep(SCHEMA_RETRY_DELAY_SECONDS)
+
+
+def _invalidate_tenant_engine(tenant_id: str) -> None:
+    """Drops the cached engine of a tenant and closes its connection pool."""
+    engine = _tenant_engines.pop(tenant_id, None)
+    if engine is not None:
+        engine.dispose()
+
+
+def get_tenant_engine(tenant_id: str, force_reconnect: bool = False) -> Engine:
+    if force_reconnect:
+        _invalidate_tenant_engine(tenant_id)
+    else:
+        engine = _tenant_engines.get(tenant_id)
+        if engine is not None:
+            return engine
+
+    with _system_engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT postgres_host, postgres_port, postgres_user, "
+                "postgres_password, postgres_db FROM tenants WHERE tenant_id = :t"
+            ),
+            {"t": tenant_id},
+        ).fetchone()
+
+    if row is None:
+        raise TenantNotFound(f"Tenant '{tenant_id}' not found in registry.")
+
+    url = URL.create(
+        "postgresql+psycopg",
+        username=row.postgres_user,
+        password=row.postgres_password,
+        host=row.postgres_host,
+        port=row.postgres_port,
+        database=row.postgres_db,
+    )
+    engine = create_engine(url, pool_pre_ping=True)
+    try:
+        _ensure_tenant_schema(engine, tenant_id)
+    except Exception:
+        engine.dispose()
+        raise
+
+    _tenant_engines[tenant_id] = engine
+    log.info("Tenant engine for '%s' ready", tenant_id)
+    return engine
+
+
+def run_in_tenant(tenant_id: str, operation: Callable[[Engine], T]) -> T:
+    """Runs operation(engine) on the tenant DB, rebuilding a stale engine once."""
+    try:
+        return operation(get_tenant_engine(tenant_id))
+    except OperationalError:
+        log.warning("Tenant DB access failed for '%s' - dropping cached engine and retrying once", tenant_id)
+        return operation(get_tenant_engine(tenant_id, force_reconnect=True))

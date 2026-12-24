@@ -173,6 +173,22 @@ services:
       - tenant-net
     restart: unless-stopped
 
+  crew-command-service:
+    build: ./services/crew-command-service
+    container_name: uretos-crew-command-service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      system-postgres:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: "amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/"
+      SYSTEM_DB_URL: "postgresql+psycopg://uretos_system:uretos_system_dev_pass@system-postgres:5432/uretos_system"
+    networks:
+      - default
+      - tenant-net
+    restart: unless-stopped
+
   machine-query-service:
     build: ./services/machine-query-service
     container_name: uretos-machine-query-service
