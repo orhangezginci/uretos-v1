@@ -16,12 +16,15 @@ from __future__ import annotations
 import logging
 import os
 import time
+import uuid
 from typing import Callable, TypeVar
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
+from crew_rules import CrewRejected, validate_new_member
 from models import CrewMemberModel
 
 log = logging.getLogger("crew-command-service.db")
@@ -120,3 +123,38 @@ def run_in_tenant(tenant_id: str, operation: Callable[[Engine], T]) -> T:
     except OperationalError:
         log.warning("Tenant DB access failed for '%s' - dropping cached engine and retrying once", tenant_id)
         return operation(get_tenant_engine(tenant_id, force_reconnect=True))
+
+
+def _insert_member(engine: Engine, member_id: str, tenant_id: str, fields: dict) -> dict:
+    with Session(engine) as db:
+        member = db.get(CrewMemberModel, member_id)  # already there if a retry follows a successful commit
+        if member is None:
+            member = CrewMemberModel(member_id=member_id, tenant_id=tenant_id, **fields)
+            db.add(member)
+            db.commit()
+        return {"member_id": member.member_id, **{key: getattr(member, key) for key in fields}}
+
+
+def create_crew_member(tenant_id: str, data: dict) -> tuple[dict | None, str | None, str | None]:
+    """-> (member, error_reason, error_code). error_code: invalid_crew_member, tenant_not_found,
+    tenant_db_unreachable, internal_error."""
+    try:
+        fields = validate_new_member(data)
+        member_id = f"CR-{uuid.uuid4().hex[:12].upper()}"
+        member = run_in_tenant(tenant_id, lambda engine: _insert_member(engine, member_id, tenant_id, fields))
+        return member, None, None
+
+    except CrewRejected as e:
+        return None, e.reason, e.code
+
+    except TenantNotFound as e:
+        return None, str(e), "tenant_not_found"
+
+    except OperationalError:
+        # Full details only in the log: the reason travels to external clients.
+        log.exception("Tenant database not reachable for tenant '%s'", tenant_id)
+        return None, "Tenant database not reachable.", "tenant_db_unreachable"
+
+    except Exception:
+        log.exception("Creating a crew member failed for tenant '%s'", tenant_id)
+        return None, "Internal error.", "internal_error"
