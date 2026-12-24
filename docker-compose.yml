@@ -173,6 +173,25 @@ services:
       - tenant-net
     restart: unless-stopped
 
+  crew-api:
+    build: ./services/crew-api
+    container_name: uretos-crew-api
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: "amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.crew-api.rule=PathPrefix(`/api/v1/crew`)"
+      - "traefik.http.routers.crew-api.entrypoints=web"
+      - "traefik.http.services.crew-api.loadbalancer.server.port=8080"
+      - "traefik.docker.network=uretos-tenant-net"
+    networks:
+      - default
+      - tenant-net
+    restart: unless-stopped
+
   crew-command-service:
     build: ./services/crew-command-service
     container_name: uretos-crew-command-service
