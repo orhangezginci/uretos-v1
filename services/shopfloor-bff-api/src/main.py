@@ -88,15 +88,17 @@ status_cache = StatusCache()
 telemetry_cache = TelemetryCache()
 
 # Thread-safe Liste für aktive SSE-Client-Warteschlangen
-client_queues: list[asyncio.Queue] = []
+client_queues: list[tuple[str, asyncio.Queue]] = []
 client_queues_lock = threading.Lock()
 
 
 def broadcast_event(event_type: str, data: dict) -> None:
-    """Sendet ein Event an alle zurzeit verbundenen SSE-Clients."""
+    """Sendet ein Event an alle verbundenen SSE-Clients desselben Tenants."""
     payload = json.dumps({"type": event_type, "data": data})
     with client_queues_lock:
-        for q in client_queues:
+        for tenant_id, q in client_queues:
+            if tenant_id != data.get("tenant_id"):
+                continue
             try:
                 q.put_nowait(payload)
             except asyncio.QueueFull:
@@ -141,7 +143,7 @@ def handle_telemetry_event(envelope: dict) -> None:
             {
                 "tenant_id": tenant_id,
                 "machine_id": machine_id,
-                "telemetry": telemetry,
+                "telemetry": incoming,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             },
         )
@@ -526,8 +528,9 @@ async def shopfloor_stream(request: Request, tenant_id: str):
         raise HTTPException(status_code=400, detail="Ungültige tenant_id")
 
     q = asyncio.Queue(maxsize=100)
+    client = (tenant_id, q)
     with client_queues_lock:
-        client_queues.append(q)
+        client_queues.append(client)
 
     async def event_generator():
         try:
@@ -544,7 +547,7 @@ async def shopfloor_stream(request: Request, tenant_id: str):
                     yield {"event": "ping", "data": json.dumps({"time": datetime.now(timezone.utc).isoformat()})}
         finally:
             with client_queues_lock:
-                if q in client_queues:
-                    client_queues.remove(q)
+                if client in client_queues:
+                    client_queues.remove(client)
 
     return EventSourceResponse(event_generator())
