@@ -15,7 +15,7 @@ class CrewRejected(Exception):
         self.reason = reason
 
 
-_FIELDS = {"name", "role", "clearance_level", "skills", "zone", "focus", "progress"}
+_FIELDS = {"name", "role_id", "clearance_level", "skills", "zone", "focus", "progress"}
 
 
 def _invalid(reason: str) -> CrewRejected:
@@ -51,7 +51,7 @@ def validate_new_member(data: dict) -> dict:
     focus = data.get("focus")
     return {
         "name": _text(data.get("name"), "name"),
-        "role": _text(data.get("role"), "role"),
+        "role_id": _number(data.get("role_id"), "role_id", 1, 2147483647),
         "clearance_level": _number(data.get("clearance_level", 1), "clearance_level", 1, 4),
         "skills": [_text(s, "skills") for s in skills],
         "zone": zone,

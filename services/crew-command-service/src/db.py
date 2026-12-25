@@ -147,6 +147,8 @@ def create_crew_member(tenant_id: str, data: dict) -> tuple[dict | None, str | N
     tenant_db_unreachable, internal_error."""
     try:
         fields = validate_new_member(data)
+        if not role_exists(fields["role_id"]):
+            raise CrewRejected("invalid_crew_member", f"Unknown role_id: {fields['role_id']}")
         member_id = f"CR-{uuid.uuid4().hex[:12].upper()}"
         member = run_in_tenant(tenant_id, lambda engine: _insert_member(engine, member_id, tenant_id, fields))
         return member, None, None
