@@ -19,13 +19,13 @@ import time
 import uuid
 from typing import Callable, TypeVar
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from crew_rules import CrewRejected, validate_new_member
-from models import CrewMemberModel
+from models import CrewMemberModel, LovModel
 
 log = logging.getLogger("crew-command-service.db")
 
@@ -52,6 +52,13 @@ def init_db() -> None:
     """Only verifies that the system registry is reachable. Tenant tables are created on first use."""
     with _system_engine.connect() as conn:
         conn.execute(text("SELECT 1"))
+
+
+def role_exists(role_id: int) -> bool:
+    """True if role_id is a known crew role (in any language)."""
+    statement = select(LovModel.id).where(LovModel.lov_type == "crew_role", LovModel.group_id == role_id).limit(1)
+    with _system_engine.connect() as conn:
+        return conn.execute(statement).first() is not None
 
 
 def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:

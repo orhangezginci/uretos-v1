@@ -32,3 +32,14 @@ class CrewMemberModel(Base):
         CheckConstraint("zone IN ('available', 'station', 'training')", name="ck_crew_zone"),
         CheckConstraint("progress BETWEEN 0 AND 100", name="ck_crew_progress"),
     )
+
+
+class LovModel(Base):
+    """READ ONLY: the `lov` table lives in system_db and belongs to lov-command-service."""
+
+    __tablename__ = "lov"
+
+    id = Column(Integer, primary_key=True)
+    lov_type = Column(String(64), nullable=False)
+    group_id = Column(Integer, nullable=False)
+    language_code = Column(String(8), nullable=False)
