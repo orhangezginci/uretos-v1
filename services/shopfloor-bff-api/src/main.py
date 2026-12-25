@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 import urllib.error
 import urllib.parse
@@ -24,6 +25,8 @@ import pika
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sse_starlette.sse import EventSourceResponse
+
+from cloudevents import build_envelope
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("shopfloor-bff-api")
@@ -519,6 +522,57 @@ async def shopfloor_machine_status(machine_id: str, tenant_id: str, limit: int =
         log.warning("Status-Abfrage für '%s'/'%s' fehlgeschlagen: %s", tenant_id, machine_id, exc)
         raise HTTPException(status_code=502, detail=str(exc))
     return result
+
+
+def query_lov_rpc(lov_type: str, language_code: str, timeout: float = 10) -> dict | None:
+    """Fragt eine Werteliste beim lov-query-service ab. Liefert das Antwort-Event oder None (Timeout)."""
+    correlation_id = str(uuid.uuid4())
+    connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
+    try:
+        channel = connection.channel()
+        channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
+        reply_queue = channel.queue_declare(queue="", exclusive=True).method.queue
+        channel.queue_bind(queue=reply_queue, exchange=EXCHANGE, routing_key="uretos.lov.event.*")
+
+        envelope = build_envelope(
+            event_type="uretos.lov.query.list",
+            source="uretos/services/shopfloor-bff-api",
+            data={"lov_type": lov_type, "language_code": language_code},
+            tenant_id="system",
+            messagetype="query",
+            correlation_id=correlation_id,
+        )
+        channel.basic_publish(exchange=EXCHANGE, routing_key=envelope["type"], body=json.dumps(envelope).encode("utf-8"))
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            _, _, body = channel.basic_get(queue=reply_queue, auto_ack=True)
+            if body is None:
+                time.sleep(0.05)
+                continue
+            reply = json.loads(body)
+            if reply.get("correlationid") == correlation_id:
+                return reply
+        return None
+    finally:
+        connection.close()
+
+
+@app.get("/api/v1/shopfloor/lov")
+async def shopfloor_lov(lov_type: str, lang: str = "en"):
+    """Liefert eine Werteliste (z. B. crew_role) in einer Sprache."""
+    try:
+        reply = await asyncio.to_thread(query_lov_rpc, lov_type, lang)
+    except Exception:
+        log.exception("LOV-Abfrage '%s' fehlgeschlagen", lov_type)
+        raise HTTPException(status_code=502, detail="Werteliste nicht abrufbar")
+    if reply is None:
+        raise HTTPException(status_code=504, detail="Keine Antwort vom lov-query-service")
+    data = reply["data"]
+    if reply["type"] == "uretos.lov.event.list_failed":
+        status = 400 if data.get("error_code") == "invalid_query" else 500
+        raise HTTPException(status_code=status, detail=data.get("reason"))
+    return data
 
 
 @app.get("/api/v1/shopfloor/stream")
