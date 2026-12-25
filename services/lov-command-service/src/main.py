@@ -1,7 +1,7 @@
 """
 lov-command-service
 
-Skeleton: connects to RabbitMQ and declares its queue. No database, no commands yet.
+Skeleton: connects to RabbitMQ and declares its queue. Creates the `lov` table; no commands yet.
 """
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import logging
 import os
 
 import pika
+
+from db import init_db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lov-command-service")
@@ -24,6 +26,9 @@ def callback(ch, method, properties, body):
 
 
 def main():
+    log.info("Preparing system database...")
+    init_db()
+
     log.info("Starting lov-command-service consumer...")
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
     channel = connection.channel()
