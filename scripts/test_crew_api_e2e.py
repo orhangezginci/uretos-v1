@@ -1,0 +1,77 @@
+"""
+E2E test: REST -> crew-api -> RabbitMQ -> crew-command-service -> tenant DB.
+
+Run from the repo root while the stack is up:
+  python3 scripts/test_crew_api_e2e.py
+"""
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import uuid
+
+URL = "http://localhost:8888/api/v1/crew"
+TENANT = "schwarzwald-metallwaren"
+
+# Runs inside crew-command-service, which already knows how to reach the tenant DB.
+DB_CODE = """
+import json, sys
+from sqlalchemy import text
+from db import get_tenant_engine
+action, tenant, name = sys.argv[1:4]
+with get_tenant_engine(tenant).begin() as conn:
+    if action == "delete":
+        conn.execute(text("DELETE FROM crew_members WHERE name = :n"), {"n": name})
+    else:
+        rows = conn.execute(text("SELECT member_id, role, clearance_level FROM crew_members WHERE name = :n"), {"n": name})
+        print(json.dumps([list(r) for r in rows]))
+"""
+
+
+def db(action, name):
+    command = ["docker", "compose", "exec", "-T", "crew-command-service", "python", "-c", DB_CODE, action, TENANT, name]
+    out = subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+    return json.loads(out.splitlines()[-1]) if action == "select" else None
+
+
+def post(payload):
+    request = urllib.request.Request(URL, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        return error.code, json.load(error)
+
+
+failed = 0
+
+
+def check(label, ok, detail):
+    global failed
+    failed += not ok
+    print("PASS" if ok else "FAIL", label, "->", detail)
+
+
+run = uuid.uuid4().hex[:8]
+valid_name, invalid_name = f"E2E Valid {run}", f"E2E Invalid {run}"
+member = {"tenant_id": TENANT, "role": "Operator", "clearance_level": 2, "skills": ["CNC"]}
+
+try:
+    status, body = post({**member, "name": valid_name})
+    member_id = body.get("member", {}).get("member_id")
+    check("valid POST returns 201", status == 201 and bool(member_id), f"{status} {member_id}")
+
+    rows = db("select", valid_name)
+    check("valid member is in the tenant DB", rows == [[member_id, "Operator", 2]], rows)
+
+    status, body = post({**member, "name": invalid_name, "clearance_level": 9})
+    check("invalid POST returns 400", status == 400 and body.get("error_code") == "invalid_crew_member", f"{status} {body.get('error_code')}")
+
+    rows = db("select", invalid_name)
+    check("invalid member is not in the tenant DB", rows == [], rows)
+finally:
+    db("delete", valid_name)  # leave no test data behind
+    db("delete", invalid_name)
+
+sys.exit(1 if failed else 0)
