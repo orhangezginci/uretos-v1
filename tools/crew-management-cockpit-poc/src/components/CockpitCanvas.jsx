@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 import {
   Engine,
   Scene,
@@ -12,7 +12,11 @@ import {
   StandardMaterial,
   DynamicTexture,
   TransformNode,
+  PointerEventTypes,
+  Plane,
+  Matrix,
 } from "@babylonjs/core"
+import { updateCrewMember } from "../services/crewApi"
 
 const ZONES = {
   available: { key: "available", label: "Available", color: "#2F80ED", cx: -8.2, cz: 2.2, w: 9.2, d: 9.2 },
@@ -23,6 +27,8 @@ const ZONES = {
 export default function CockpitCanvas({ crew }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
+  const draggingIdRef = useRef(null)
+  const hoverZoneKeyRef = useRef(null)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -92,6 +98,14 @@ export default function CockpitCanvas({ crew }) {
     groundMat.specularColor = new Color3(0.05, 0.08, 0.1)
     ground.material = groundMat
 
+    // Ground plane for raycasting
+    const groundPlane = Plane.FromPositionAndNormal(Vector3.Zero(), Vector3.Up())
+    const getGroundPoint = () => {
+      const ray = scene.createPickingRay(scene.pointerX, scene.pointerY, Matrix.Identity(), camera)
+      const dist = ray.intersectsPlane(groundPlane)
+      return dist == null ? null : ray.origin.add(ray.direction.scale(dist))
+    }
+
     // Zone plates
     Object.values(ZONES).forEach((z) => {
       const plate = MeshBuilder.CreateBox(`zone_${z.key}`, { width: z.w, height: 0.06, depth: z.d }, scene)
@@ -121,6 +135,7 @@ export default function CockpitCanvas({ crew }) {
       )
       baseBottom.position.y = 0.1
       baseBottom.parent = root
+      baseBottom.isPickable = true
 
       const plinthMat = new StandardMaterial(`pm_${member.member_id}`, scene)
       plinthMat.diffuseColor = new Color3(0.07, 0.11, 0.14)
@@ -133,6 +148,7 @@ export default function CockpitCanvas({ crew }) {
       )
       baseTop.position.y = 0.31
       baseTop.parent = root
+      baseTop.isPickable = true
       baseTop.material = plinthMat
 
       // Status ring
@@ -143,11 +159,12 @@ export default function CockpitCanvas({ crew }) {
       )
       ring.position.y = 0.21
       ring.parent = root
+      ring.isPickable = true
       const ringMat = new StandardMaterial(`prm_${member.member_id}`, scene)
       ringMat.emissiveColor = zoneCol
       ring.material = ringMat
 
-      // Statue body (simplified humanoid)
+      // Statue body
       const statueMat = new StandardMaterial(`sm_${member.member_id}`, scene)
       statueMat.diffuseColor = new Color3(0.21, 0.29, 0.34)
       statueMat.specularColor = new Color3(0.45, 0.58, 0.68)
@@ -159,6 +176,7 @@ export default function CockpitCanvas({ crew }) {
       )
       leftLeg.position.set(-0.12, 0.72, 0)
       leftLeg.parent = root
+      leftLeg.isPickable = true
       leftLeg.material = statueMat
 
       const rightLeg = MeshBuilder.CreateCylinder(
@@ -168,6 +186,7 @@ export default function CockpitCanvas({ crew }) {
       )
       rightLeg.position.set(0.12, 0.72, 0)
       rightLeg.parent = root
+      rightLeg.isPickable = true
       rightLeg.material = statueMat
 
       const pelvis = MeshBuilder.CreateBox(
@@ -177,6 +196,7 @@ export default function CockpitCanvas({ crew }) {
       )
       pelvis.position.set(0, 1.06, 0)
       pelvis.parent = root
+      pelvis.isPickable = true
       pelvis.material = statueMat
 
       const torso = MeshBuilder.CreateCylinder(
@@ -187,6 +207,7 @@ export default function CockpitCanvas({ crew }) {
       torso.scaling.z = 0.58
       torso.position.set(0, 1.38, 0)
       torso.parent = root
+      torso.isPickable = true
       torso.material = statueMat
 
       const head = MeshBuilder.CreateSphere(
@@ -196,6 +217,7 @@ export default function CockpitCanvas({ crew }) {
       )
       head.position.set(0, 1.94, 0)
       head.parent = root
+      head.isPickable = true
       head.material = statueMat
 
       // Drop beam under statue
@@ -216,40 +238,125 @@ export default function CockpitCanvas({ crew }) {
       return { root, ringMat, dropBeamMat, zoneCol }
     }
 
-    // Layout crew in zones
+    // Detect which zone a ground point is in
+    function detectZoneAt(pt) {
+      for (const z of Object.values(ZONES)) {
+        if (Math.abs(pt.x - z.cx) <= z.w / 2 && Math.abs(pt.z - z.cz) <= z.d / 2) {
+          return z.key
+        }
+      }
+      return null
+    }
+
+    // Layout crew in zones (called every frame)
     function layoutCrew() {
       const counts = { available: 0, station: 0, training: 0 }
 
       crew.forEach((m) => {
-        counts[m.zone || "available"] += 1
+        const zoneKey = m.zone || "available"
+        counts[zoneKey] += 1
         let obj = statuesRef.current.get(m.member_id)
         if (!obj) {
           obj = createStatue(m)
           statuesRef.current.set(m.member_id, obj)
         }
 
-        const z = ZONES[m.zone || "available"]
-        const cols = m.zone === "station" ? 5 : 3
+        const z = ZONES[zoneKey]
+        const cols = zoneKey === "station" ? 5 : 3
         const sx = 2.25
         const sz = 2.35
-        const idx = counts[m.zone || "available"] - 1
+        const idx = counts[zoneKey] - 1
         const r = Math.floor(idx / cols)
         const c = idx % cols
-        const rowsEst = Math.max(1, Math.ceil(crew.filter((x) => x.zone === m.zone).length / cols))
+        const rowsEst = Math.max(1, Math.ceil(crew.filter((x) => x.zone === zoneKey).length / cols))
         const ox = -((cols - 1) * sx) / 2
         const oz = -((rowsEst - 1) * sz) / 2
 
-        obj.root.position.set(
-          z.cx + ox + c * sx,
-          0,
-          z.cz + oz + r * sz
-        )
+        const targetX = z.cx + ox + c * sx
+        const targetZ = z.cz + oz + r * sz
+
+        if (m.member_id !== draggingIdRef.current) {
+          obj.root.position.x += (targetX - obj.root.position.x) * 0.22
+          obj.root.position.z += (targetZ - obj.root.position.z) * 0.22
+        } else {
+          obj.root.position.x = targetX
+          obj.root.position.z = targetZ
+        }
       })
     }
 
-    layoutCrew()
+    // Update zone highlights on plates
+    function updateZoneHighlights() {
+      Object.values(ZONES).forEach((z) => {
+        const plate = scene.getMeshByName(`zone_${z.key}`)
+        if (!plate) return
+        const isHover = draggingIdRef.current && hoverZoneKeyRef.current === z.key
+        const col = Color3.FromHexString(z.color)
+        plate.material.emissiveColor = isHover
+          ? col.scale(0.55)
+          : col.scale(0.18)
+        plate.material.alpha = isHover ? 0.85 : 0.55
+      })
+    }
 
-    engine.runRenderLoop(() => scene.render())
+    // Handle zone change via API
+    async function handleZoneChange(memberId, newZone) {
+      const m = crew.find((x) => x.member_id === memberId)
+      if (!m || m.zone === newZone) return
+
+      try {
+        await updateCrewMember(memberId, { zone: newZone })
+        hoverZoneKeyRef.current = null
+      } catch (err) {
+        console.error("Zone change failed:", err)
+      }
+    }
+
+    // Pointer events for drag & drop
+    scene.onPointerObservable.add((pi) => {
+      if (pi.type === PointerEventTypes.POINTERDOWN) {
+        const pick = pi.pickInfo
+        if (pick && pick.hit && pick.pickedMesh && pick.pickedMesh.metadata && pick.pickedMesh.metadata.crewId) {
+          const cid = pick.pickedMesh.metadata.crewId
+          draggingIdRef.current = cid
+          camera.detachControl(canvas)
+          const obj = statuesRef.current.get(cid)
+          if (obj) obj.root.position.y = 0.85
+          hoverZoneKeyRef.current = null
+          updateZoneHighlights()
+          pi.skipOnPointerObservable = true
+        }
+      } else if (pi.type === PointerEventTypes.POINTERMOVE) {
+        if (!draggingIdRef.current) return
+        const pt = getGroundPoint()
+        if (pt) {
+          const obj = statuesRef.current.get(draggingIdRef.current)
+          if (obj) obj.root.position.set(pt.x, 0.85, pt.z)
+          const zone = detectZoneAt(pt)
+          hoverZoneKeyRef.current = zone
+          updateZoneHighlights()
+        }
+      } else if (pi.type === PointerEventTypes.POINTERUP) {
+        if (draggingIdRef.current) {
+          const m = crew.find((x) => x.member_id === draggingIdRef.current)
+          if (m && hoverZoneKeyRef.current && hoverZoneKeyRef.current !== m.zone) {
+            handleZoneChange(draggingIdRef.current, hoverZoneKeyRef.current)
+          }
+          draggingIdRef.current = null
+          hoverZoneKeyRef.current = null
+          camera.attachControl(canvas, true)
+          updateZoneHighlights()
+        }
+      }
+    })
+
+    layoutCrew()
+    updateZoneHighlights()
+
+    engine.runRenderLoop(() => {
+      layoutCrew()
+      scene.render()
+    })
     const handleResize = () => engine.resize()
     window.addEventListener("resize", handleResize)
 
