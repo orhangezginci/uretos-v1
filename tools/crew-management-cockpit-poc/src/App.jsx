@@ -108,7 +108,13 @@ export default function App() {
   return (
     <div className="app-container">
       {/* FULL-SCREEN BABYLON CANVAS */}
-      <CockpitCanvas crew={members} focusedId={focusedId} layoutMode={layoutMode} />
+      <CockpitCanvas
+        crew={members}
+        focusedId={focusedId}
+        layoutMode={layoutMode}
+        activeQuickFilter={activeQuickFilter}
+        searchQuery={searchQuery}
+      />
 
       {/* PROJECTED 2D LOD TAGS LAYER */}
       <div id="lod-layer" className="lod-layer" />

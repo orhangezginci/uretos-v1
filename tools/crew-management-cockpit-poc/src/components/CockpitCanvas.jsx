@@ -30,7 +30,7 @@ const MACHINES = [
   { id: "M-DMG",    name: "DMG Mori NLX", label: "Turning Cell", minLevel: 3, reqSkill: "Turning", cx: 4.2, cz: -1.8, w: 3.0, d: 2.6, h: 2.1 },
 ]
 
-export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring" }) {
+export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "" }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
   const machineMeshesRef = useRef(new Map())
@@ -43,12 +43,23 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
   const zonePlatesRef = useRef(new Map())
 
-  const isEligibleForMachine = useCallback((member, machine) => {
+    const isEligibleForMachine = useCallback((member, machine) => {
     if (!member || !machine) return false
     if (member.clearance_level < machine.minLevel) return false
     if (member.zone === "training" && machine.minLevel >= 3) return false
     return true
   }, [])
+
+  const matchesFilter = useCallback((m) => {
+    if (activeQuickFilter === "available" && m.zone !== "available") return false
+    if (activeQuickFilter === "station" && m.zone !== "station") return false
+    if (activeQuickFilter === "training" && m.zone !== "training") return false
+    if (activeQuickFilter === "lvl3" && m.clearance_level < 3) return false
+    if (activeQuickFilter === "machine" && !MACHINES.some((mc) => mc.assignedId === m.member_id)) return false
+    const q = searchQuery.trim().toLowerCase()
+    if (q && !`${m.name || ""} ${(m.skills || []).join(" ")}`.toLowerCase().includes(q)) return false
+    return true
+  }, [activeQuickFilter, searchQuery])
 
   const createStatue = useCallback((member, scene) => {
     const root = new TransformNode(`ped_${member.member_id}`, scene)
@@ -312,12 +323,13 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         const zone = ZONES[m.zone || "available"]
         const dotCol = zone.color
         const isFocused = m.member_id === focusedId
+        const filterMatch = matchesFilter(m)
 
         el.style.left = `${(proj.x / rw) * window.innerWidth}px`
         el.style.top = `${(proj.y / rh) * window.innerHeight}px`
-        el.style.opacity = isFocused ? "1" : "0.88"
-        el.style.pointerEvents = "auto"
-        el.style.zIndex = isFocused ? "22" : "12"
+        el.style.opacity = isFocused ? "1" : filterMatch ? "0.88" : "0.14"
+        el.style.pointerEvents = filterMatch || isFocused ? "auto" : "none"
+        el.style.zIndex = isFocused ? "22" : filterMatch ? "12" : "8"
         el.style.borderColor = isFocused ? "#18C4D8" : "#20323E"
 
         el.innerHTML = showDetail
@@ -524,8 +536,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           : col
 
         const isDraftStage = m.member_id === draggingIdRef.current
-        const filterMatch = true // simplified
-        const isFilteredOut = false
+        const filterMatch = matchesFilter(m)
+        const isFilteredOut = !filterMatch && !highlight && m.member_id !== draggingIdRef.current
         const isLucid = (isHovering && !highlight && m.member_id !== draggingIdRef.current) || isDraftStage
         obj.root.getChildMeshes().forEach((child) => {
           if (child.name.startsWith("sm_")) {
@@ -639,7 +651,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       window.removeEventListener("resize", handleResize)
       engine.dispose()
     }
-  }, [crew, focusedId, layoutMode, isEligibleForMachine])
+  }, [crew, focusedId, layoutMode, isEligibleForMachine, matchesFilter])
 
   return <canvas ref={canvasRef} className="render-canvas" />
 }
