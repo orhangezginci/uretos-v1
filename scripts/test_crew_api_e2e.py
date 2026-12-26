@@ -1,5 +1,5 @@
 """
-E2E test: REST -> crew-api -> RabbitMQ -> crew-command-service -> tenant DB.
+E2E test: REST -> crew-api -> RabbitMQ -> crew command/query service -> tenant DB.
 
 Run from the repo root while the stack is up:
   python3 scripts/test_crew_api_e2e.py
@@ -44,6 +44,14 @@ def post(payload):
         return error.code, json.load(error)
 
 
+def get_list(tenant_id):
+    try:
+        with urllib.request.urlopen(f"{URL}?tenant_id={tenant_id}", timeout=30) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        return error.code, json.load(error)
+
+
 failed = 0
 
 
@@ -77,6 +85,17 @@ try:
 
     rows = db("select", unknown_name)
     check("member with unknown role_id is not in the tenant DB", rows == [], rows)
+
+    status, body = get_list(TENANT)
+    listed = body.get("members", [])
+    found = [(m["member_id"], m["role_id"]) for m in listed if m["name"] == valid_name]
+    check("created member is in the GET list", status == 200 and found == [(member_id, 102)], f"{status} {found}")
+
+    rejected = [m["name"] for m in listed if m["name"] in (invalid_name, unknown_name)]
+    check("rejected members are not in the GET list", status == 200 and rejected == [], rejected)
+
+    status, body = get_list("no-such-tenant")
+    check("list of an unknown tenant returns 404", status == 404 and body.get("error_code") == "tenant_not_found", f"{status} {body.get('error_code')}")
 finally:
     db("delete", valid_name)  # leave no test data behind
     db("delete", invalid_name)
