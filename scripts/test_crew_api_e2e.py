@@ -52,6 +52,16 @@ def get_list(tenant_id):
         return error.code, json.load(error)
 
 
+def patch(member_id, changes):
+    body = json.dumps({"tenant_id": TENANT, **changes}).encode()
+    request = urllib.request.Request(f"{URL}/{member_id}", body, {"Content-Type": "application/json"}, method="PATCH")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        return error.code, json.load(error)
+
+
 failed = 0
 
 
@@ -96,6 +106,23 @@ try:
 
     status, body = get_list("no-such-tenant")
     check("list of an unknown tenant returns 404", status == 404 and body.get("error_code") == "tenant_not_found", f"{status} {body.get('error_code')}")
+
+    status, body = patch(member_id, {"clearance_level": 3})
+    updated = body.get("member", {})
+    check("valid PATCH returns 200", status == 200 and updated.get("clearance_level") == 3, f"{status} {updated.get('clearance_level')}")
+
+    rows = db("select", valid_name)
+    check("update is saved, role unchanged", rows == [[member_id, 102, 3]], rows)
+    check("other fields are unchanged", updated.get("name") == valid_name and updated.get("skills") == ["CNC"], f"{updated.get('name')} {updated.get('skills')}")
+
+    status, body = patch(member_id, {"clearance_level": 9})
+    check("invalid PATCH returns 400", status == 400 and body.get("error_code") == "invalid_crew_member", f"{status} {body.get('error_code')}")
+
+    rows = db("select", valid_name)
+    check("invalid PATCH changed nothing", rows == [[member_id, 102, 3]], rows)
+
+    status, body = patch("CR-UNKNOWN", {"clearance_level": 2})
+    check("PATCH of an unknown member returns 404", status == 404 and body.get("error_code") == "member_not_found", f"{status} {body.get('error_code')}")
 finally:
     db("delete", valid_name)  # leave no test data behind
     db("delete", invalid_name)
