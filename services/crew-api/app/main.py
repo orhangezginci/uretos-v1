@@ -30,6 +30,14 @@ ERROR_STATUS = {
     "invalid_crew_member": 400,
     "tenant_not_found": 404,
     "member_not_found": 404,
+    "invalid_assignment": 400,
+    "invalid_requirement": 400,
+    "machine_not_found": 404,
+    "assignment_not_found": 404,
+    "role_taken": 409,
+    "clearance_too_low": 409,
+    "training_not_allowed": 409,
+    "requirement_conflict": 409,
     "tenant_db_unreachable": 503,
 }
 
@@ -206,6 +214,63 @@ def delete_member(member_id):
         return jsonify({"error": data.get("reason"), "error_code": data.get("error_code")}), status
 
     return "", 204
+
+
+def run_crew_command(command: str, data: dict, tenant_id: str, success: str, failure: str):
+    """Sends one command. -> (event data, None) on success, (None, error response) otherwise."""
+    try:
+        reply = publish_command_and_wait(
+            f"uretos.crew.command.{command}", data, tenant_id,
+            f"uretos.crew.event.{success}", f"uretos.crew.event.{failure}",
+        )
+    except pika.exceptions.AMQPError:
+        log.exception("RabbitMQ not reachable")
+        return None, (jsonify({"error": "Message broker not reachable."}), 503)
+
+    if reply is None:
+        return None, (jsonify({"error": "No reply from crew-command-service."}), 504)
+
+    result = reply["data"]
+    if reply["type"] == f"uretos.crew.event.{failure}":
+        status = ERROR_STATUS.get(result.get("error_code"), 500)
+        return None, (jsonify({"error": result.get("reason"), "error_code": result.get("error_code")}), status)
+    return result, None
+
+
+@app.route("/api/v1/crew/<member_id>/machines/<machine_id>", methods=["PUT"])
+def assign_machine(member_id, machine_id):
+    tenant_id = (request.get_json(silent=True) or {}).get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id:
+        return jsonify({"error": "'tenant_id' is required."}), 400
+
+    _, error = run_crew_command(
+        "assign", {"member_id": member_id, "machine_id": machine_id}, tenant_id, "assigned", "assign_failed")
+    return error or (jsonify({"assignment": {"member_id": member_id, "machine_id": machine_id}}), 200)
+
+
+@app.route("/api/v1/crew/<member_id>/machines/<machine_id>", methods=["DELETE"])
+def unassign_machine(member_id, machine_id):
+    tenant_id = request.args.get("tenant_id")
+    if not tenant_id:
+        return jsonify({"error": "'tenant_id' is required."}), 400
+
+    _, error = run_crew_command(
+        "unassign", {"member_id": member_id, "machine_id": machine_id}, tenant_id, "unassigned", "unassign_failed")
+    return error or ("", 204)
+
+
+@app.route("/api/v1/crew/machines/<machine_id>/requirement", methods=["PUT"])
+def set_requirement(machine_id):
+    body = request.get_json(silent=True) or {}
+    tenant_id = body.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id:
+        return jsonify({"error": "'tenant_id' is required."}), 400
+
+    level = body.get("min_clearance_level")
+    _, error = run_crew_command(
+        "set_requirement", {"machine_id": machine_id, "min_clearance_level": level}, tenant_id,
+        "requirement_set", "set_requirement_failed")
+    return error or (jsonify({"requirement": {"machine_id": machine_id, "min_clearance_level": level}}), 200)
 
 
 if __name__ == "__main__":
