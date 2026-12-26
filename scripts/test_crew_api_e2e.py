@@ -24,7 +24,7 @@ with get_tenant_engine(tenant).begin() as conn:
     if action == "delete":
         conn.execute(text("DELETE FROM crew_members WHERE name = :n"), {"n": name})
     else:
-        rows = conn.execute(text("SELECT member_id, role, clearance_level FROM crew_members WHERE name = :n"), {"n": name})
+        rows = conn.execute(text("SELECT member_id, role_id, clearance_level FROM crew_members WHERE name = :n"), {"n": name})
         print(json.dumps([list(r) for r in rows]))
 """
 
@@ -55,7 +55,8 @@ def check(label, ok, detail):
 
 run = uuid.uuid4().hex[:8]
 valid_name, invalid_name = f"E2E Valid {run}", f"E2E Invalid {run}"
-member = {"tenant_id": TENANT, "role": "Operator", "clearance_level": 2, "skills": ["CNC"]}
+unknown_name = f"E2E Unknown {run}"
+member = {"tenant_id": TENANT, "role_id": 102, "clearance_level": 2, "skills": ["CNC"]}
 
 try:
     status, body = post({**member, "name": valid_name})
@@ -63,15 +64,22 @@ try:
     check("valid POST returns 201", status == 201 and bool(member_id), f"{status} {member_id}")
 
     rows = db("select", valid_name)
-    check("valid member is in the tenant DB", rows == [[member_id, "Operator", 2]], rows)
+    check("valid member is in the tenant DB", rows == [[member_id, 102, 2]], rows)
 
     status, body = post({**member, "name": invalid_name, "clearance_level": 9})
     check("invalid POST returns 400", status == 400 and body.get("error_code") == "invalid_crew_member", f"{status} {body.get('error_code')}")
 
     rows = db("select", invalid_name)
     check("invalid member is not in the tenant DB", rows == [], rows)
+
+    status, body = post({**member, "name": unknown_name, "role_id": 999})
+    check("unknown role_id returns 400", status == 400 and body.get("error_code") == "invalid_crew_member", f"{status} {body.get('error')}")
+
+    rows = db("select", unknown_name)
+    check("member with unknown role_id is not in the tenant DB", rows == [], rows)
 finally:
     db("delete", valid_name)  # leave no test data behind
     db("delete", invalid_name)
+    db("delete", unknown_name)
 
 sys.exit(1 if failed else 0)
