@@ -6,6 +6,7 @@ import {
   deleteCrewMember,
   subscribeCrewEvents,
 } from "./services/crewApi"
+import CockpitCanvas from "./components/CockpitCanvas"
 import "./App.css"
 
 const TENANT_ID = "schwarzwald-metallwaren"
@@ -76,41 +77,42 @@ export default function App() {
 
   return (
     <div className="app-container">
-      <header className="toolbar">
-        <h1>uretOS Crew Management Cockpit POC</h1>
-        <div className="toolbar-right">
-          <span className={`status-badge ${status.includes("Fehler") ? "error" : "ok"}`}>{status}</span>
-          <button className="btn-add" onClick={handleCreate}>+ Mitglied</button>
-        </div>
-      </header>
-
-      {error && <div className="error-banner">{error}</div>}
-
-      <main className="crew-grid">
-        {members.map((m) => (
-          <article key={m.member_id} className="crew-card">
-            <div className="card-head">
-              <span className={`chip zone-${m.zone}`}>{m.zone}</span>
-              <span className="chip">L{m.clearance_level}</span>
-            </div>
-            <h2 className="card-name">{m.name}</h2>
-            <p className="card-role">Role ID: {m.role_id}</p>
-            <p className="card-skills">{m.skills?.join(", ") || "—"}</p>
-            <p className="card-focus">{m.focus || "—"}</p>
-            <div className="card-progress">
-              <span>Progress</span>
-              <div className="progress-track">
-                <div
-                  className="progress-bar"
-                  style={{ width: `${Math.max(0, Math.min(100, m.progress || 0))}%` }}
-                />
+      <CockpitCanvas crew={members} />
+      <aside className="cockpit-hud">
+        <header className="hud-bar">
+          <h1>uretOS Crew Management Cockpit POC</h1>
+          <div className="hud-right">
+            <span className={`status-badge ${status.includes("Fehler") ? "error" : "ok"}`}>{status}</span>
+            <button className="btn-add" onClick={handleCreate}>+ Mitglied</button>
+          </div>
+        </header>
+        {error && <div className="error-banner">{error}</div>}
+        <div className="crew-list">
+          {members.map((m) => (
+            <article key={m.member_id} className="crew-card">
+              <div className="card-head">
+                <span className={`chip zone-${m.zone}`}>{m.zone}</span>
+                <span className="chip">L{m.clearance_level}</span>
               </div>
-              <span className="progress-value">{m.progress || 0}%</span>
-            </div>
-          </article>
-        ))}
-        {members.length === 0 && <p className="empty">Noch keine Crew-Mitglieder.</p>}
-      </main>
+              <h2 className="card-name">{m.name}</h2>
+              <p className="card-role">Role ID: {m.role_id}</p>
+              <p className="card-skills">{m.skills?.join(", ") || "—"}</p>
+              <p className="card-focus">{m.focus || "—"}</p>
+              <div className="card-progress">
+                <span>Progress</span>
+                <div className="progress-track">
+                  <div
+                    className="progress-bar"
+                    style={{ width: `${Math.max(0, Math.min(100, m.progress || 0))}%` }}
+                  />
+                </div>
+                <span className="progress-value">{m.progress || 0}%</span>
+              </div>
+            </article>
+          ))}
+          {members.length === 0 && <p className="empty">Noch keine Crew-Mitglieder.</p>}
+        </div>
+      </aside>
     </div>
   )
 }
