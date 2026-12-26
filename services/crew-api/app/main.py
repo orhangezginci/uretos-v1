@@ -44,6 +44,15 @@ ERROR_STATUS = {
 app = Flask(__name__)
 
 
+@app.after_request
+def _add_cors_headers(response):
+    """Allow the crew cockpit POC (and other same-origin UI clients) to call this API."""
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Accept"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+    return response
+
+
 def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, success_type: str, failure_type: str,
                              messagetype: str = "command"):
     """Sends a command and returns the matching success or failure event, or None on timeout."""
