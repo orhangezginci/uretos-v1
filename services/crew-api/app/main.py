@@ -29,6 +29,7 @@ TIMEOUT_SECONDS = int(os.environ.get("CREW_API_RPC_TIMEOUT_SECONDS", "15"))
 ERROR_STATUS = {
     "invalid_crew_member": 400,
     "tenant_not_found": 404,
+    "member_not_found": 404,
     "tenant_db_unreachable": 503,
 }
 
@@ -143,6 +144,39 @@ def create_member():
         return jsonify({"error": data.get("reason"), "error_code": data.get("error_code")}), status
 
     return jsonify({"member": data["member"]}), 201
+
+
+@app.route("/api/v1/crew/<member_id>", methods=["PATCH"])
+def update_member(member_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "A JSON object is required."}), 400
+
+    tenant_id = body.pop("tenant_id", None)
+    if not isinstance(tenant_id, str) or not tenant_id:
+        return jsonify({"error": "'tenant_id' is required."}), 400
+
+    try:
+        reply = publish_command_and_wait(
+            "uretos.crew.command.update",
+            {**body, "member_id": member_id},  # the id in the URL wins
+            tenant_id,
+            "uretos.crew.event.updated",
+            "uretos.crew.event.update_failed",
+        )
+    except pika.exceptions.AMQPError:
+        log.exception("RabbitMQ not reachable")
+        return jsonify({"error": "Message broker not reachable."}), 503
+
+    if reply is None:
+        return jsonify({"error": "No reply from crew-command-service."}), 504
+
+    data = reply["data"]
+    if reply["type"] == "uretos.crew.event.update_failed":
+        status = ERROR_STATUS.get(data.get("error_code"), 500)
+        return jsonify({"error": data.get("reason"), "error_code": data.get("error_code")}), status
+
+    return jsonify({"member": data["member"]}), 200
 
 
 if __name__ == "__main__":
