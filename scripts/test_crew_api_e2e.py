@@ -23,6 +23,9 @@ action, tenant, name = sys.argv[1:4]
 with get_tenant_engine(tenant).begin() as conn:
     if action == "delete":
         conn.execute(text("DELETE FROM crew_members WHERE name = :n"), {"n": name})
+    elif action == "archived":
+        rows = conn.execute(text("SELECT archived_at IS NOT NULL FROM crew_members WHERE name = :n"), {"n": name})
+        print(json.dumps([r[0] for r in rows]))
     else:
         rows = conn.execute(text("SELECT member_id, role_id, clearance_level FROM crew_members WHERE name = :n"), {"n": name})
         print(json.dumps([list(r) for r in rows]))
@@ -32,7 +35,7 @@ with get_tenant_engine(tenant).begin() as conn:
 def db(action, name):
     command = ["docker", "compose", "exec", "-T", "crew-command-service", "python", "-c", DB_CODE, action, TENANT, name]
     out = subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
-    return json.loads(out.splitlines()[-1]) if action == "select" else None
+    return json.loads(out.splitlines()[-1]) if action != "delete" else None
 
 
 def post(payload):
@@ -58,6 +61,15 @@ def patch(member_id, changes):
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        return error.code, json.load(error)
+
+
+def delete(member_id):
+    request = urllib.request.Request(f"{URL}/{member_id}?tenant_id={TENANT}", method="DELETE")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, {}
     except urllib.error.HTTPError as error:
         return error.code, json.load(error)
 
@@ -123,6 +135,22 @@ try:
 
     status, body = patch("CR-UNKNOWN", {"clearance_level": 2})
     check("PATCH of an unknown member returns 404", status == 404 and body.get("error_code") == "member_not_found", f"{status} {body.get('error_code')}")
+
+    status, body = delete(member_id)
+    check("DELETE returns 204", status == 204, status)
+
+    status, body = get_list(TENANT)
+    still_listed = [m for m in body.get("members", []) if m["member_id"] == member_id]
+    check("deleted member is not in the GET list", status == 200 and still_listed == [], still_listed)
+
+    rows = db("archived", valid_name)
+    check("row is kept and marked as archived", rows == [True], rows)
+
+    status, body = delete(member_id)
+    check("second DELETE returns 404", status == 404 and body.get("error_code") == "member_not_found", f"{status} {body.get('error_code')}")
+
+    status, body = patch(member_id, {"clearance_level": 2})
+    check("PATCH of a deleted member returns 404", status == 404 and body.get("error_code") == "member_not_found", f"{status} {body.get('error_code')}")
 finally:
     db("delete", valid_name)  # leave no test data behind
     db("delete", invalid_name)
