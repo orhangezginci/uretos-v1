@@ -35,7 +35,8 @@ ERROR_STATUS = {
 app = Flask(__name__)
 
 
-def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, success_type: str, failure_type: str):
+def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, success_type: str, failure_type: str,
+                             messagetype: str = "command"):
     """Sends a command and returns the matching success or failure event, or None on timeout."""
     correlation_id = str(uuid.uuid4())
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
@@ -52,7 +53,7 @@ def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, succ
             source=SOURCE,
             data=data,
             tenant_id=tenant_id,
-            messagetype="command",
+            messagetype=messagetype,
             correlation_id=correlation_id,
         )
         channel.basic_publish(
@@ -79,6 +80,36 @@ def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, succ
 @app.route("/api/v1/crew/healthz", methods=["GET"])
 def healthz():
     return jsonify({"status": "ok", "service": "crew-api"})
+
+
+@app.route("/api/v1/crew", methods=["GET"])
+def list_crew():
+    tenant_id = request.args.get("tenant_id")
+    if not tenant_id:
+        return jsonify({"error": "'tenant_id' is required."}), 400
+
+    try:
+        reply = publish_command_and_wait(
+            "uretos.crew.query.list",
+            {},
+            tenant_id,
+            "uretos.crew.query.listed",
+            "uretos.crew.query.list_failed",
+            messagetype="query",
+        )
+    except pika.exceptions.AMQPError:
+        log.exception("RabbitMQ not reachable")
+        return jsonify({"error": "Message broker not reachable."}), 503
+
+    if reply is None:
+        return jsonify({"error": "No reply from crew-query-service."}), 504
+
+    data = reply["data"]
+    if reply["type"] == "uretos.crew.query.list_failed":
+        status = ERROR_STATUS.get(data.get("error_code"), 500)
+        return jsonify({"error": data.get("reason"), "error_code": data.get("error_code")}), status
+
+    return jsonify({"members": data["members"]}), 200
 
 
 @app.route("/api/v1/crew", methods=["POST"])
