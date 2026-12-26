@@ -12,7 +12,8 @@ import os
 import pika
 
 from cloudevents import build_envelope
-from db import archive_crew_member, create_crew_member, init_db, update_crew_member
+from db import (archive_crew_member, assign_member, create_crew_member, init_db,
+                set_machine_requirement, unassign_member, update_crew_member)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("crew-command-service")
@@ -52,8 +53,41 @@ def publish_event(ch, event_type: str, data: dict, tenant_id: str, correlation_i
     )
 
 
+# command -> (db function, id fields, further fields, success event, failure event)
+ASSIGNMENT_COMMANDS = {
+    "uretos.crew.command.assign": (
+        assign_member, ("member_id", "machine_id"), (),
+        "uretos.crew.event.assigned", "uretos.crew.event.assign_failed"),
+    "uretos.crew.command.unassign": (
+        unassign_member, ("member_id", "machine_id"), (),
+        "uretos.crew.event.unassigned", "uretos.crew.event.unassign_failed"),
+    "uretos.crew.command.set_requirement": (
+        set_machine_requirement, ("machine_id",), ("min_clearance_level",),
+        "uretos.crew.event.requirement_set", "uretos.crew.event.set_requirement_failed"),
+}
+
+
+def run_assignment_command(routing_key: str, tenant_id: str, data: dict) -> tuple[str, dict]:
+    function, id_fields, other_fields, success_type, failure_type = ASSIGNMENT_COMMANDS[routing_key]
+    fields = {name: data.get(name) for name in id_fields + other_fields}
+
+    missing = [name for name in id_fields if not isinstance(fields[name], str) or not fields[name]]
+    if missing:
+        result, reason, code = None, f"Missing: {', '.join(missing)}", "invalid_assignment"
+    else:
+        result, reason, code = function(tenant_id, *fields.values())
+
+    if reason:
+        log.info("%s rejected for tenant '%s': [%s] %s", routing_key, tenant_id, code, reason)
+        return failure_type, {"tenant_id": tenant_id, **fields, "reason": reason, "error_code": code}
+    log.info("%s done for tenant '%s': %s", routing_key, tenant_id, result)
+    return success_type, {"tenant_id": tenant_id, **result}
+
+
 def run_command(routing_key: str, tenant_id: str, data: dict) -> tuple[str, dict]:
     """Executes one command. -> (event type, event data)."""
+    if routing_key in ASSIGNMENT_COMMANDS:
+        return run_assignment_command(routing_key, tenant_id, data)
     if routing_key == UPDATE_COMMAND:
         changes = dict(data)
         member_id = changes.pop("member_id", None)
@@ -110,6 +144,8 @@ def main():
     channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=CREATE_COMMAND)
     channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=UPDATE_COMMAND)
     channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=DELETE_COMMAND)
+    for command in ASSIGNMENT_COMMANDS:
+        channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=command)
 
     channel.basic_qos(prefetch_count=1)
     channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback)
