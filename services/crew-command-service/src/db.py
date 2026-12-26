@@ -26,7 +26,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from crew_rules import CrewRejected, validate_new_member, validate_update
-from models import CrewMemberModel, LovModel
+from models import Base, CrewAssignmentModel, CrewMemberModel, LovModel, MachineRequirementModel
 
 log = logging.getLogger("crew-command-service.db")
 
@@ -65,7 +65,9 @@ def role_exists(role_id: int) -> bool:
 def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:
     for attempt in range(1, SCHEMA_RETRY_ATTEMPTS + 1):
         try:
-            CrewMemberModel.__table__.create(bind=engine, checkfirst=True)
+            # Explicit list: `lov` shares this Base but belongs to system_db.
+            tables = [m.__table__ for m in (CrewMemberModel, CrewAssignmentModel, MachineRequirementModel)]
+            Base.metadata.create_all(bind=engine, tables=tables)
             return
         except OperationalError:
             if attempt == SCHEMA_RETRY_ATTEMPTS:

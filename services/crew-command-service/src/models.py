@@ -3,7 +3,7 @@ SQLAlchemy models for crew-command-service.
 """
 from __future__ import annotations
 
-from sqlalchemy import JSON, CheckConstraint, Column, DateTime, Integer, String, func
+from sqlalchemy import JSON, CheckConstraint, Column, DateTime, ForeignKey, Integer, String, func
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
@@ -43,3 +43,28 @@ class LovModel(Base):
     lov_type = Column(String(64), nullable=False)
     group_id = Column(Integer, nullable=False)
     language_code = Column(String(8), nullable=False)
+
+
+class CrewAssignmentModel(Base):
+    """Who works on which machine. Each pair exists only once."""
+
+    __tablename__ = "crew_assignments"
+
+    member_id = Column(String(36), ForeignKey("crew_members.member_id", ondelete="CASCADE"), primary_key=True)
+    machine_id = Column(String(255), primary_key=True, index=True)  # unique within a tenant
+    tenant_id = Column(String(255), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class MachineRequirementModel(Base):
+    """What a machine demands of its crew. No row means level 1."""
+
+    __tablename__ = "crew_machine_requirements"
+
+    machine_id = Column(String(255), primary_key=True)
+    tenant_id = Column(String(255), nullable=False)
+    min_clearance_level = Column(Integer, nullable=False, server_default="1")
+
+    __table_args__ = (
+        CheckConstraint("min_clearance_level BETWEEN 1 AND 4", name="ck_requirement_level"),
+    )
