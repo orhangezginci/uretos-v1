@@ -114,10 +114,8 @@ export default function App() {
         layoutMode={layoutMode}
         activeQuickFilter={activeQuickFilter}
         searchQuery={searchQuery}
+        onStatueClick={(cid) => setFocusedId(cid)}
       />
-
-      {/* PROJECTED 2D LOD TAGS LAYER */}
-      <div id="lod-layer" className="lod-layer" />
 
       {/* TOP STATUS BAR */}
       <header className="header">

@@ -24,14 +24,13 @@ const ZONES = {
   training:  { key: "training",  label: "Training",   color: "#E59A2B", cx: 8.4,  cz: 2.2, w: 8.8, d: 9.2 },
 }
 
-export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "" }) {
+export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "", onStatueClick }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
   const draggingIdRef = useRef(null)
   const hoverZoneKeyRef = useRef(null)
   const carouselAngleRef = useRef(0)
   const targetCarouselAngleRef = useRef(0)
-  const lodElsRef = useRef(new Map())
   const zonePlatesRef = useRef(new Map())
 
   const matchesFilter = useCallback((m) => {
@@ -305,75 +304,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       return dist == null ? null : ray.origin.add(ray.direction.scale(dist))
     }
 
-    // LOD tag DOM layer
-    const lodLayer = document.getElementById("lod-layer")
-    const ensureLodEl = (m) => {
-      if (lodElsRef.current.has(m.member_id)) return lodElsRef.current.get(m.member_id)
-      const el = document.createElement("div")
-      el.className = "lod-tag"
-      el.style.position = "fixed"
-      el.style.transform = "translate(-50%, -100%)"
-      el.style.pointerEvents = "auto"
-      el.style.cursor = "pointer"
-      el.style.transition = "opacity 150ms ease, border-color 150ms ease, transform 150ms ease"
-      el.style.backdropFilter = "blur(8px)"
-      el.style.WebkitBackdropFilter = "blur(8px)"
-      lodLayer.appendChild(el)
-      lodElsRef.current.set(m.member_id, el)
-      return el
-    }
-
-    const updateLodTags = () => {
-      const showDetail = camera.radius < 29
-      const rw = engine.getRenderWidth()
-      const rh = engine.getRenderHeight()
-      const vp = camera.viewport.toGlobal(rw, rh)
-
-      crew.forEach((m) => {
-        const obj = statuesRef.current.get(m.member_id)
-        if (!obj) return
-        const el = ensureLodEl(m)
-        const worldPos = obj.root.position.clone()
-        worldPos.y += 2.32
-        const proj = Vector3.Project(worldPos, Matrix.Identity(), scene.getTransformMatrix(), vp)
-
-        if (proj.z < 0 || proj.z > 1) {
-          el.style.opacity = "0"
-          el.style.pointerEvents = "none"
-          return
-        }
-
-        const zone = ZONES[m.zone || "available"]
-        const dotCol = zone.color
-        const isFocused = m.member_id === focusedId
-        const filterMatch = matchesFilter(m)
-
-        el.style.left = `${(proj.x / rw) * window.innerWidth}px`
-        el.style.top = `${(proj.y / rh) * window.innerHeight}px`
-        el.style.opacity = isFocused ? "1" : filterMatch ? "0.88" : "0.14"
-        el.style.pointerEvents = filterMatch || isFocused ? "auto" : "none"
-        el.style.zIndex = isFocused ? "22" : filterMatch ? "12" : "8"
-        el.style.borderColor = isFocused ? "#18C4D8" : "#20323E"
-
-        el.innerHTML = showDetail
-          ? `<div style="display:flex;align-items:center;gap:6px;font-family:'Space Grotesk',sans-serif;font-weight:600;color:#E6EFF4;font-size:11px;white-space:nowrap">
-               <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotCol};flex-shrink:0"></span>${m.name}
-             </div>
-             <div style="font-family:'Space Grotesk',sans-serif;font-size:9px;color:rgba(140,163,178,0.8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px">${m.role || ""}</div>`
-          : `<div style="display:flex;align-items:center;gap:4px;font-family:'Space Grotesk',sans-serif;font-weight:600;color:#E6EFF4;font-size:11px;white-space:nowrap">
-               <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotCol};flex-shrink:0"></span>${(m.name || "").split(" ").pop() || ""}
-             </div>`
-      })
-
-      const currentIds = new Set(crew.map((m) => m.member_id))
-      lodElsRef.current.forEach((el, id) => {
-        if (!currentIds.has(id)) {
-          el.remove()
-          lodElsRef.current.delete(id)
-        }
-      })
-    }
-
     // Handle zone change via API
     const handleZoneChange = async (memberId, newZone) => {
       const m = crew.find((x) => x.member_id === memberId)
@@ -541,12 +471,13 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     }
     canvas.addEventListener("wheel", onWheel, { passive: false })
 
-    // Pointer events for drag & drop between zones
+    // Pointer events for drag & drop between zones + click to focus
     scene.onPointerObservable.add((pi) => {
       if (pi.type === PointerEventTypes.POINTERDOWN) {
         const pick = pi.pickInfo
         if (pick && pick.hit && pick.pickedMesh && pick.pickedMesh.metadata && pick.pickedMesh.metadata.crewId) {
           const cid = pick.pickedMesh.metadata.crewId
+          if (onStatueClick) onStatueClick(cid)
           draggingIdRef.current = cid
           camera.detachControl(canvas)
           const obj = statuesRef.current.get(cid)
@@ -593,7 +524,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         }
       }
       layoutCrew()
-      updateLodTags()
       scene.render()
     })
 
@@ -605,7 +535,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       window.removeEventListener("resize", handleResize)
       engine.dispose()
     }
-  }, [crew, focusedId, layoutMode, matchesFilter, createStatue])
+  }, [crew, focusedId, layoutMode, matchesFilter, createStatue, onStatueClick])
 
   return <canvas ref={canvasRef} className="render-canvas" />
 }
