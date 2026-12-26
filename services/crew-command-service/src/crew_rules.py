@@ -58,3 +58,12 @@ def validate_new_member(data: dict) -> dict:
         "focus": None if focus is None else _text(focus, "focus"),
         "progress": _number(data.get("progress", 0), "progress", 0, 100),
     }
+
+
+def validate_update(data: dict) -> dict:
+    """Returns the cleaned values of the sent fields only, or raises CrewRejected."""
+    if not data:
+        raise _invalid("Nothing to update.")
+    # Fill the required fields with placeholders so the same rules apply as on create.
+    checked = validate_new_member({"name": "placeholder", "role_id": 1, **data})
+    return {field: checked[field] for field in data}
