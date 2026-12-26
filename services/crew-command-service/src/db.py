@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, TypeVar
 
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, delete, inspect, select, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -217,6 +217,8 @@ def _apply_archive(engine: Engine, tenant_id: str, member_id: str, archived_at: 
         if member is None or member.tenant_id != tenant_id or member.archived_at not in (None, archived_at):
             raise CrewRejected("member_not_found", f"Crew member '{member_id}' not found.")
         member.archived_at = archived_at
+        # An archived member works nowhere: free their role on every machine.
+        db.execute(delete(CrewAssignmentModel).where(CrewAssignmentModel.member_id == member_id))
         db.commit()
         return {field: getattr(member, field) for field in _MEMBER_FIELDS}
 
@@ -308,4 +310,36 @@ def assign_member(tenant_id: str, member_id: str, machine_id: str) -> tuple[dict
 
     except Exception:
         log.exception("Assigning '%s' to '%s' failed for tenant '%s'", member_id, machine_id, tenant_id)
+        return None, "Internal error.", "internal_error"
+
+
+def _apply_unassignment(engine: Engine, tenant_id: str, member_id: str, machine_id: str) -> dict:
+    with Session(engine) as db:
+        assignment = db.get(CrewAssignmentModel, (member_id, machine_id))
+        if assignment is None or assignment.tenant_id != tenant_id:
+            raise CrewRejected("assignment_not_found", f"'{member_id}' is not assigned to '{machine_id}'.")
+        db.delete(assignment)
+        db.commit()
+        return {"member_id": member_id, "machine_id": machine_id}
+
+
+def unassign_member(tenant_id: str, member_id: str, machine_id: str) -> tuple[dict | None, str | None, str | None]:
+    """-> (removed assignment, error_reason, error_code). error_code: assignment_not_found,
+    tenant_not_found, tenant_db_unreachable, internal_error."""
+    try:
+        removed = run_in_tenant(tenant_id, lambda engine: _apply_unassignment(engine, tenant_id, member_id, machine_id))
+        return removed, None, None
+
+    except CrewRejected as e:
+        return None, e.reason, e.code
+
+    except TenantNotFound as e:
+        return None, str(e), "tenant_not_found"
+
+    except OperationalError:
+        log.exception("Tenant database not reachable for tenant '%s'", tenant_id)
+        return None, "Tenant database not reachable.", "tenant_db_unreachable"
+
+    except Exception:
+        log.exception("Unassigning '%s' from '%s' failed for tenant '%s'", member_id, machine_id, tenant_id)
         return None, "Internal error.", "internal_error"
