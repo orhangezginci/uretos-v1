@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, TypeVar
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -240,4 +240,72 @@ def archive_crew_member(tenant_id: str, member_id: str) -> tuple[dict | None, st
 
     except Exception:
         log.exception("Archiving crew member '%s' failed for tenant '%s'", member_id, tenant_id)
+        return None, "Internal error.", "internal_error"
+
+
+TRAINING_BLOCKED_FROM_LEVEL = 3  # members in training stay off machines of this level and higher
+
+
+def _apply_assignment(engine: Engine, tenant_id: str, member_id: str, machine_id: str) -> dict:
+    with Session(engine) as db:  # one transaction: lock, check, write
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:m))"), {"m": machine_id})
+
+        member = db.get(CrewMemberModel, member_id)
+        if member is None or member.tenant_id != tenant_id or member.archived_at is not None:
+            raise CrewRejected("member_not_found", f"Crew member '{member_id}' not found.")
+
+        # `machines` belongs to machine-command-service: READ ONLY here.
+        known = inspect(db.connection()).has_table("machines") and db.execute(
+            text("SELECT 1 FROM machines WHERE machine_id = :m AND tenant_id = :t"),
+            {"m": machine_id, "t": tenant_id},
+        ).first()
+        if not known:
+            raise CrewRejected("machine_not_found", f"Machine '{machine_id}' not found.")
+
+        result = {"member_id": member_id, "machine_id": machine_id}
+        if db.get(CrewAssignmentModel, (member_id, machine_id)) is not None:
+            return result  # already assigned
+
+        requirement = db.get(MachineRequirementModel, machine_id)
+        min_level = requirement.min_clearance_level if requirement else 1
+        if member.clearance_level < min_level:
+            raise CrewRejected("clearance_too_low", f"Machine '{machine_id}' requires clearance level {min_level}.")
+        if member.zone == "training" and min_level >= TRAINING_BLOCKED_FROM_LEVEL:
+            raise CrewRejected("training_not_allowed", f"Members in training cannot work on '{machine_id}'.")
+
+        same_role = db.execute(
+            select(CrewMemberModel.member_id)
+            .join(CrewAssignmentModel, CrewAssignmentModel.member_id == CrewMemberModel.member_id)
+            .where(CrewAssignmentModel.machine_id == machine_id,
+                   CrewMemberModel.role_id == member.role_id,
+                   CrewMemberModel.archived_at.is_(None))
+            .limit(1)
+        ).first()
+        if same_role:
+            raise CrewRejected("role_taken", f"Machine '{machine_id}' already has a member with this role.")
+
+        db.add(CrewAssignmentModel(member_id=member_id, machine_id=machine_id, tenant_id=tenant_id))
+        db.commit()
+        return result
+
+
+def assign_member(tenant_id: str, member_id: str, machine_id: str) -> tuple[dict | None, str | None, str | None]:
+    """-> (assignment, error_reason, error_code). error_code: member_not_found, machine_not_found,
+    clearance_too_low, training_not_allowed, role_taken, tenant_not_found, tenant_db_unreachable, internal_error."""
+    try:
+        assignment = run_in_tenant(tenant_id, lambda engine: _apply_assignment(engine, tenant_id, member_id, machine_id))
+        return assignment, None, None
+
+    except CrewRejected as e:
+        return None, e.reason, e.code
+
+    except TenantNotFound as e:
+        return None, str(e), "tenant_not_found"
+
+    except OperationalError:
+        log.exception("Tenant database not reachable for tenant '%s'", tenant_id)
+        return None, "Tenant database not reachable.", "tenant_db_unreachable"
+
+    except Exception:
+        log.exception("Assigning '%s' to '%s' failed for tenant '%s'", member_id, machine_id, tenant_id)
         return None, "Internal error.", "internal_error"
