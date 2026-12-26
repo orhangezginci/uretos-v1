@@ -152,6 +152,12 @@ def handle_telemetry_event(envelope: dict) -> None:
         )
 
 
+def handle_crew_event(envelope: dict) -> None:
+    data = envelope.get("data") or {}
+    tenant_id = envelope.get("tenantid") or data.get("tenant_id")
+    broadcast_event("crew_event", {**data, "tenant_id": tenant_id})
+
+
 def _consume_events(stop: threading.Event) -> None:
     while not stop.is_set():
         try:
@@ -160,9 +166,10 @@ def _consume_events(stop: threading.Event) -> None:
             channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
             queue = channel.queue_declare(queue="", exclusive=True).method.queue
 
-            # Höre auf alle Maschinen-Events (Status + Telemetrie)
+            # Höre auf Maschinen-Events und Crew-Events
             channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key="uretos.machine.event.#")
-            log.info("BFF Event-Consumer mit RabbitMQ verbunden (uretos.machine.event.#)")
+            channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key="uretos.crew.event.#")
+            log.info("BFF Event-Consumer mit RabbitMQ verbunden (uretos.machine.event.#, uretos.crew.event.#)")
 
             for method, _props, body in channel.consume(queue, auto_ack=True, inactivity_timeout=1):
                 if stop.is_set():
@@ -176,6 +183,8 @@ def _consume_events(stop: threading.Event) -> None:
                         handle_status_event(envelope)
                     elif routing_key == TELEMETRY_EVENT or "telemetry" in routing_key:
                         handle_telemetry_event(envelope)
+                    elif routing_key.startswith("uretos.crew.event."):
+                        handle_crew_event(envelope)
                 except Exception:
                     log.exception("Fehler beim Verarbeiten des Events in der BFF")
             connection.close()
