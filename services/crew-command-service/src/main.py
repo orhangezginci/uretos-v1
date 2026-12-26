@@ -12,7 +12,7 @@ import os
 import pika
 
 from cloudevents import build_envelope
-from db import create_crew_member, init_db, update_crew_member
+from db import archive_crew_member, create_crew_member, init_db, update_crew_member
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("crew-command-service")
@@ -30,6 +30,9 @@ CREATE_FAILED_EVENT = "uretos.crew.event.create_failed"
 UPDATE_COMMAND = "uretos.crew.command.update"
 UPDATED_EVENT = "uretos.crew.event.updated"
 UPDATE_FAILED_EVENT = "uretos.crew.event.update_failed"
+DELETE_COMMAND = "uretos.crew.command.delete"
+DELETED_EVENT = "uretos.crew.event.deleted"
+DELETE_FAILED_EVENT = "uretos.crew.event.delete_failed"
 
 
 def publish_event(ch, event_type: str, data: dict, tenant_id: str, correlation_id):
@@ -59,6 +62,14 @@ def run_command(routing_key: str, tenant_id: str, data: dict) -> tuple[str, dict
         else:
             member, reason, code = None, "'member_id' is required.", "invalid_crew_member"
         success_type, failure_type = UPDATED_EVENT, UPDATE_FAILED_EVENT
+        failure_data = {"tenant_id": tenant_id, "member_id": member_id}
+    elif routing_key == DELETE_COMMAND:
+        member_id = data.get("member_id")
+        if isinstance(member_id, str) and member_id:
+            member, reason, code = archive_crew_member(tenant_id, member_id)
+        else:
+            member, reason, code = None, "'member_id' is required.", "invalid_crew_member"
+        success_type, failure_type = DELETED_EVENT, DELETE_FAILED_EVENT
         failure_data = {"tenant_id": tenant_id, "member_id": member_id}
     else:
         member, reason, code = create_crew_member(tenant_id, data)
@@ -98,6 +109,7 @@ def main():
 
     channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=CREATE_COMMAND)
     channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=UPDATE_COMMAND)
+    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=DELETE_COMMAND)
 
     channel.basic_qos(prefetch_count=1)
     channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback)
