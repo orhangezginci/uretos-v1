@@ -24,38 +24,21 @@ const ZONES = {
   training:  { key: "training",  label: "Training",   color: "#E59A2B", cx: 8.4,  cz: 2.2, w: 8.8, d: 9.2 },
 }
 
-const MACHINES = [
-  { id: "M-HERMLE", name: "Hermle C400", label: "5-Axis Cell", minLevel: 3, reqSkill: "5-Axis", cx: -4.2, cz: -1.8, w: 3.1, d: 2.6, h: 2.2 },
-  { id: "M-KUKA",   name: "Kuka KR-16",  label: "Robot Cell",  minLevel: 2, reqSkill: "Robotics", cx: 0.0, cz: 2.6, w: 2.8, d: 2.6, h: 2.0 },
-  { id: "M-DMG",    name: "DMG Mori NLX", label: "Turning Cell", minLevel: 3, reqSkill: "Turning", cx: 4.2, cz: -1.8, w: 3.0, d: 2.6, h: 2.1 },
-]
-
 export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "" }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
-  const machineMeshesRef = useRef(new Map())
   const draggingIdRef = useRef(null)
   const hoverZoneKeyRef = useRef(null)
-  const hoverMachineIdRef = useRef(null)
   const carouselAngleRef = useRef(0)
   const targetCarouselAngleRef = useRef(0)
   const lodElsRef = useRef(new Map())
-
   const zonePlatesRef = useRef(new Map())
-
-    const isEligibleForMachine = useCallback((member, machine) => {
-    if (!member || !machine) return false
-    if (member.clearance_level < machine.minLevel) return false
-    if (member.zone === "training" && machine.minLevel >= 3) return false
-    return true
-  }, [])
 
   const matchesFilter = useCallback((m) => {
     if (activeQuickFilter === "available" && m.zone !== "available") return false
     if (activeQuickFilter === "station" && m.zone !== "station") return false
     if (activeQuickFilter === "training" && m.zone !== "training") return false
     if (activeQuickFilter === "lvl3" && m.clearance_level < 3) return false
-    if (activeQuickFilter === "machine" && !MACHINES.some((mc) => mc.assignedId === m.member_id)) return false
     const q = searchQuery.trim().toLowerCase()
     if (q && !`${m.name || ""} ${(m.skills || []).join(" ")}`.toLowerCase().includes(q)) return false
     return true
@@ -208,19 +191,9 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       if (mode === "carousel") {
         camera.beta = Math.PI / 2.28
         camera.radius = 23.5
-      } else if (mode === "overlay") {
-        camera.beta = Math.PI / 3.1
-        camera.radius = 28
-      } else if (mode === "ring") {
-        camera.beta = Math.PI / 3.1
-        camera.radius = 26
-      } else if (mode === "unified") {
-        camera.beta = Math.PI / 3.1
-        camera.radius = 26
       } else {
-        // zones
         camera.beta = Math.PI / 3.1
-        camera.radius = 26
+        camera.radius = mode === "overlay" ? 28 : 26
       }
     }
 
@@ -269,6 +242,61 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     groundMat.specularColor = new Color3(0.05, 0.08, 0.1)
     ground.material = groundMat
 
+    // === Central beaming podium (emitter + holo beam) ===
+    const emitterGroup = new TransformNode("carouselEmitter", scene)
+
+    const emitterBase = MeshBuilder.CreateCylinder(
+      "emitterBase",
+      { diameterTop: 3.4, diameterBottom: 4.4, height: 0.32, tessellation: 48 },
+      scene
+    )
+    emitterBase.position.y = 0.16
+    emitterBase.parent = emitterGroup
+    const emitterBaseMat = new StandardMaterial("emitterBaseMat", scene)
+    emitterBaseMat.diffuseColor = Color3.FromHexString("#0E171D")
+    emitterBaseMat.specularColor = new Color3(0.25, 0.4, 0.48)
+    emitterBase.material = emitterBaseMat
+
+    const emitterRing = MeshBuilder.CreateTorus(
+      "emitterRing",
+      { diameter: 2.9, thickness: 0.12, tessellation: 48 },
+      scene
+    )
+    emitterRing.position.y = 0.34
+    emitterRing.parent = emitterGroup
+    const emitterRingMat = new StandardMaterial("emitterRingMat", scene)
+    emitterRingMat.emissiveColor = Color3.FromHexString("#18C4D8")
+    emitterRing.material = emitterRingMat
+
+    const holoBeam = MeshBuilder.CreateCylinder(
+      "holoBeam",
+      { diameterTop: 3.1, diameterBottom: 2.5, height: 2.8, tessellation: 32, openEnded: true },
+      scene
+    )
+    holoBeam.position.y = 1.72
+    holoBeam.parent = emitterGroup
+    const holoBeamMat = new StandardMaterial("holoBeamMat", scene)
+    holoBeamMat.emissiveColor = Color3.FromHexString("#18C4D8")
+    holoBeamMat.alpha = 0.11
+    holoBeamMat.backFaceCulling = false
+    holoBeam.material = holoBeamMat
+
+    emitterGroup.setEnabled(layoutMode === "ring" || layoutMode === "carousel")
+
+    // === Zone plates ===
+    Object.values(ZONES).forEach((z) => {
+      const plate = MeshBuilder.CreateBox(`zone_${z.key}`, { width: z.w, height: 0.06, depth: z.d }, scene)
+      plate.position.set(z.cx, 0.03, z.cz)
+      plate.isPickable = false
+      const col = Color3.FromHexString(z.color)
+      const mat = new StandardMaterial(`zmat_${z.key}`, scene)
+      mat.diffuseColor = col.scale(0.22)
+      mat.emissiveColor = col.scale(0.18)
+      mat.alpha = 0.55
+      plate.material = mat
+      zonePlatesRef.current.set(z.key, { plate, mat, col })
+    })
+
     // Ground plane for raycasting
     const groundPlane = Plane.FromPositionAndNormal(Vector3.Zero(), Vector3.Up())
     const getGroundPoint = () => {
@@ -290,10 +318,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       el.style.transition = "opacity 150ms ease, border-color 150ms ease, transform 150ms ease"
       el.style.backdropFilter = "blur(8px)"
       el.style.WebkitBackdropFilter = "blur(8px)"
-      el.addEventListener("click", (e) => {
-        e.stopPropagation()
-        // Focus handled by parent via click on statue; here just bring to front
-      })
       lodLayer.appendChild(el)
       lodElsRef.current.set(m.member_id, el)
       return el
@@ -319,7 +343,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           return
         }
 
-        // Read zone color from material
         const zone = ZONES[m.zone || "available"]
         const dotCol = zone.color
         const isFocused = m.member_id === focusedId
@@ -342,7 +365,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
              </div>`
       })
 
-      // Remove tags for crew no longer present
       const currentIds = new Set(crew.map((m) => m.member_id))
       lodElsRef.current.forEach((el, id) => {
         if (!currentIds.has(id)) {
@@ -352,65 +374,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       })
     }
 
-    // Zone plates
-    Object.values(ZONES).forEach((z) => {
-      const plate = MeshBuilder.CreateBox(`zone_${z.key}`, { width: z.w, height: 0.06, depth: z.d }, scene)
-      plate.position.set(z.cx, 0.03, z.cz)
-      plate.isPickable = false
-      const col = Color3.FromHexString(z.color)
-      const mat = new StandardMaterial(`zmat_${z.key}`, scene)
-      mat.diffuseColor = col.scale(0.22)
-      mat.emissiveColor = col.scale(0.18)
-      mat.alpha = 0.55
-      plate.material = mat
-      zonePlatesRef.current.set(z.key, { plate, mat, col })
-    })
-
-    // Machine bays
-    MACHINES.forEach((mc) => {
-      const base = MeshBuilder.CreateBox(`mc_base_${mc.id}`, { width: mc.w, height: 0.14, depth: mc.d }, scene)
-      base.position.set(mc.cx, 0.07, mc.cz)
-      const baseMat = new StandardMaterial(`mc_bmat_${mc.id}`, scene)
-      baseMat.diffuseColor = new Color3(0.06, 0.10, 0.13)
-      baseMat.emissiveColor = Color3.FromHexString("#18C4D8").scale(0.18)
-      base.material = baseMat
-
-      const body = MeshBuilder.CreateBox(`mc_body_${mc.id}`, { width: mc.w * 0.72, height: mc.h, depth: mc.d * 0.62 }, scene)
-      body.position.set(mc.cx, mc.h / 2 + 0.14, mc.cz - 0.18)
-      const bodyMat = new StandardMaterial(`mc_mat_${mc.id}`, scene)
-      bodyMat.diffuseColor = new Color3(0.11, 0.16, 0.20)
-      bodyMat.specularColor = new Color3(0.35, 0.48, 0.55)
-      body.material = bodyMat
-
-      const frame = MeshBuilder.CreateTorus(`mc_ring_${mc.id}`, { diameter: Math.max(mc.w, mc.d) * 1.15, thickness: 0.09, tessellation: 48 }, scene)
-      frame.position.set(mc.cx, 0.15, mc.cz)
-      const frameMat = new StandardMaterial(`mc_rmat_${mc.id}`, scene)
-      frameMat.emissiveColor = Color3.FromHexString("#18C4D8").scale(0.45)
-      frame.material = frameMat
-
-      machineMeshesRef.current.set(mc.id, { base, baseMat, body, frame, frameMat, mc })
-    })
-
-    // Detect zone at ground point
-    const detectZoneAt = (pt) => {
-      for (const z of Object.values(ZONES)) {
-        if (Math.abs(pt.x - z.cx) <= z.w / 2 && Math.abs(pt.z - z.cz) <= z.d / 2) {
-          return z.key
-        }
-      }
-      return null
-    }
-
-    // Detect machine at ground point
-    const detectMachineAt = (pt) => {
-      for (const mc of MACHINES) {
-        if (Math.abs(pt.x - mc.cx) <= mc.w * 0.72 && Math.abs(pt.z - mc.cz) <= mc.d * 0.78) {
-          return mc.id
-        }
-      }
-      return null
-    }
-
     // Handle zone change via API
     const handleZoneChange = async (memberId, newZone) => {
       const m = crew.find((x) => x.member_id === memberId)
@@ -418,7 +381,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       try {
         await updateCrewMember(memberId, { zone: newZone })
         hoverZoneKeyRef.current = null
-        hoverMachineIdRef.current = null
       } catch (err) {
         console.error("Zone change failed:", err)
       }
@@ -460,19 +422,13 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           pos = new Vector3(0, 0.42, 0)
           rotY = Math.PI
         } else if (layoutMode === "overlay") {
-          const assignedMc = MACHINES.find((mc) => mc.assignedId === m.member_id)
-          if (assignedMc) {
-            pos = new Vector3(assignedMc.cx, 0.16, assignedMc.cz + assignedMc.d * 0.46)
-            rotY = Math.PI
-          } else {
-            const step = (Math.PI * 2) / Math.max(1, ringMembers.length)
-            const angle = ringIdx * step
-            ringIdx += 1
-            const bob = Math.sin(timeSec + ringIdx * 0.6) * 0.18
-            pos = new Vector3(Math.cos(angle) * crowdRadius, hoverHeight + bob, Math.sin(angle) * crowdRadius)
-            rotY = -angle - Math.PI / 2
-            isHovering = true
-          }
+          const step = (Math.PI * 2) / Math.max(1, ringMembers.length)
+          const angle = ringIdx * step
+          ringIdx += 1
+          const bob = Math.sin(timeSec + ringIdx * 0.6) * 0.18
+          pos = new Vector3(Math.cos(angle) * crowdRadius, hoverHeight + bob, Math.sin(angle) * crowdRadius)
+          rotY = -angle - Math.PI / 2
+          isHovering = true
         } else if (layoutMode === "ring") {
           const step = (Math.PI * 2) / Math.max(1, ringMembers.length)
           const angle = ringIdx * step
@@ -546,8 +502,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
               ? Color3.FromHexString("#18C4D8").scale(0.55)
               : isHovering
               ? highlight
-              ? Color3.FromHexString("#18C4D8").scale(0.38)
-              : col.scale(0.24)
+                ? Color3.FromHexString("#18C4D8").scale(0.38)
+                : col.scale(0.24)
               : new Color3(0, 0, 0)
           }
           if (child.name.startsWith("pm_")) {
@@ -569,11 +525,12 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         plateObj.mat.alpha = isHover ? 0.85 : layoutMode === "zones" ? 0.55 : 0.0
       })
 
-      // Update machine highlights
-      const showMachines = layoutMode === "overlay"
-      machineMeshesRef.current.forEach((obj) => {
-        // base/frame visibility
-      })
+      // Podium visibility: ring + carousel only
+      emitterGroup.setEnabled(layoutMode === "ring" || layoutMode === "carousel")
+      if (emitterGroup.isEnabled()) {
+        emitterRing.rotation.y += 0.015
+        holoBeam.rotation.y -= 0.012
+      }
     }
 
     // Wheel -> spin carousel
@@ -584,7 +541,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     }
     canvas.addEventListener("wheel", onWheel, { passive: false })
 
-    // Pointer events
+    // Pointer events for drag & drop between zones
     scene.onPointerObservable.add((pi) => {
       if (pi.type === PointerEventTypes.POINTERDOWN) {
         const pick = pi.pickInfo
@@ -595,7 +552,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           const obj = statuesRef.current.get(cid)
           if (obj) obj.root.position.y = 0.85
           hoverZoneKeyRef.current = null
-          hoverMachineIdRef.current = null
           pi.skipOnPointerObservable = true
         }
       } else if (pi.type === PointerEventTypes.POINTERMOVE) {
@@ -605,32 +561,29 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           const obj = statuesRef.current.get(draggingIdRef.current)
           if (obj) obj.root.position.set(pt.x, 0.85, pt.z)
           const zone = detectZoneAt(pt)
-          const machine = detectMachineAt(pt)
           hoverZoneKeyRef.current = zone
-          hoverMachineIdRef.current = machine
         }
       } else if (pi.type === PointerEventTypes.POINTERUP) {
         if (draggingIdRef.current) {
           const m = crew.find((x) => x.member_id === draggingIdRef.current)
-          if (m) {
-            if (hoverMachineIdRef.current) {
-              const targetMc = MACHINES.find((mc) => mc.id === hoverMachineIdRef.current)
-              if (targetMc && isEligibleForMachine(m, targetMc)) {
-                MACHINES.forEach((mc) => { if (mc.assignedId === m.member_id) mc.assignedId = null })
-                targetMc.assignedId = m.member_id
-                handleZoneChange(m.member_id, "station")
-              }
-            } else if (hoverZoneKeyRef.current && hoverZoneKeyRef.current !== m.zone) {
-              handleZoneChange(m.member_id, hoverZoneKeyRef.current)
-            }
+          if (m && hoverZoneKeyRef.current && hoverZoneKeyRef.current !== m.zone) {
+            handleZoneChange(draggingIdRef.current, hoverZoneKeyRef.current)
           }
           draggingIdRef.current = null
           hoverZoneKeyRef.current = null
-          hoverMachineIdRef.current = null
           camera.attachControl(canvas, true)
         }
       }
     })
+
+    const detectZoneAt = (pt) => {
+      for (const z of Object.values(ZONES)) {
+        if (Math.abs(pt.x - z.cx) <= z.w / 2 && Math.abs(pt.z - z.cz) <= z.d / 2) {
+          return z.key
+        }
+      }
+      return null
+    }
 
     // Render loop
     engine.runRenderLoop(() => {
@@ -648,10 +601,11 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     window.addEventListener("resize", handleResize)
 
     return () => {
+      canvas.removeEventListener("wheel", onWheel)
       window.removeEventListener("resize", handleResize)
       engine.dispose()
     }
-  }, [crew, focusedId, layoutMode, isEligibleForMachine, matchesFilter])
+  }, [crew, focusedId, layoutMode, matchesFilter, createStatue])
 
   return <canvas ref={canvasRef} className="render-canvas" />
 }
