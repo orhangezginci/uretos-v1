@@ -17,6 +17,7 @@ import logging
 import os
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Callable, TypeVar
 
 from sqlalchemy import create_engine, select, text
@@ -204,4 +205,37 @@ def update_crew_member(tenant_id: str, member_id: str, data: dict) -> tuple[dict
 
     except Exception:
         log.exception("Updating crew member '%s' failed for tenant '%s'", member_id, tenant_id)
+        return None, "Internal error.", "internal_error"
+
+
+def _apply_archive(engine: Engine, tenant_id: str, member_id: str, archived_at: datetime) -> dict:
+    with Session(engine) as db:
+        member = db.get(CrewMemberModel, member_id)
+        # The same timestamp means a retry follows our own successful commit.
+        if member is None or member.tenant_id != tenant_id or member.archived_at not in (None, archived_at):
+            raise CrewRejected("member_not_found", f"Crew member '{member_id}' not found.")
+        member.archived_at = archived_at
+        db.commit()
+        return {field: getattr(member, field) for field in _MEMBER_FIELDS}
+
+
+def archive_crew_member(tenant_id: str, member_id: str) -> tuple[dict | None, str | None, str | None]:
+    """Soft delete: the row is kept. -> (member, error_reason, error_code)."""
+    try:
+        now = datetime.now(timezone.utc)
+        member = run_in_tenant(tenant_id, lambda engine: _apply_archive(engine, tenant_id, member_id, now))
+        return member, None, None
+
+    except CrewRejected as e:
+        return None, e.reason, e.code
+
+    except TenantNotFound as e:
+        return None, str(e), "tenant_not_found"
+
+    except OperationalError:
+        log.exception("Tenant database not reachable for tenant '%s'", tenant_id)
+        return None, "Tenant database not reachable.", "tenant_db_unreachable"
+
+    except Exception:
+        log.exception("Archiving crew member '%s' failed for tenant '%s'", member_id, tenant_id)
         return None, "Internal error.", "internal_error"
