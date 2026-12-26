@@ -179,5 +179,34 @@ def update_member(member_id):
     return jsonify({"member": data["member"]}), 200
 
 
+@app.route("/api/v1/crew/<member_id>", methods=["DELETE"])
+def delete_member(member_id):
+    tenant_id = request.args.get("tenant_id")
+    if not tenant_id:
+        return jsonify({"error": "'tenant_id' is required."}), 400
+
+    try:
+        reply = publish_command_and_wait(
+            "uretos.crew.command.delete",
+            {"member_id": member_id},
+            tenant_id,
+            "uretos.crew.event.deleted",
+            "uretos.crew.event.delete_failed",
+        )
+    except pika.exceptions.AMQPError:
+        log.exception("RabbitMQ not reachable")
+        return jsonify({"error": "Message broker not reachable."}), 503
+
+    if reply is None:
+        return jsonify({"error": "No reply from crew-command-service."}), 504
+
+    data = reply["data"]
+    if reply["type"] == "uretos.crew.event.delete_failed":
+        status = ERROR_STATUS.get(data.get("error_code"), 500)
+        return jsonify({"error": data.get("reason"), "error_code": data.get("error_code")}), status
+
+    return "", 204
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8080)
