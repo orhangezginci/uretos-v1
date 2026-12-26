@@ -174,13 +174,50 @@ def create_crew_member(tenant_id: str, data: dict) -> tuple[dict | None, str | N
 _MEMBER_FIELDS = ("member_id", "name", "role_id", "clearance_level", "skills", "zone", "focus", "progress")
 
 
+def _check_assignments(db: Session, member: CrewMemberModel, old_role_id: int, old_level: int, old_zone: str) -> None:
+    """Rejects an update that would break a rule on a machine the member is assigned to.
+    Only what the update makes worse is checked, so other fields stay editable."""
+    new_role = member.role_id != old_role_id
+    lower_level = member.clearance_level < old_level
+    into_training = member.zone == "training" and old_zone != "training"
+    if not (new_role or lower_level or into_training):
+        return
+
+    machine_ids = db.scalars(
+        select(CrewAssignmentModel.machine_id)
+        .where(CrewAssignmentModel.member_id == member.member_id)
+        .order_by(CrewAssignmentModel.machine_id)  # fixed lock order, no deadlocks
+    ).all()
+    for machine_id in machine_ids:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:m))"), {"m": machine_id})
+        requirement = db.get(MachineRequirementModel, machine_id)
+        min_level = requirement.min_clearance_level if requirement else 1
+
+        if lower_level and member.clearance_level < min_level:
+            raise CrewRejected("clearance_too_low", f"Machine '{machine_id}' requires clearance level {min_level}.")
+        if into_training and min_level >= TRAINING_BLOCKED_FROM_LEVEL:
+            raise CrewRejected("training_not_allowed", f"Members in training cannot work on '{machine_id}'.")
+        if new_role and db.execute(
+            select(CrewMemberModel.member_id)
+            .join(CrewAssignmentModel, CrewAssignmentModel.member_id == CrewMemberModel.member_id)
+            .where(CrewAssignmentModel.machine_id == machine_id,
+                   CrewMemberModel.role_id == member.role_id,
+                   CrewMemberModel.member_id != member.member_id,
+                   CrewMemberModel.archived_at.is_(None))
+            .limit(1)
+        ).first():
+            raise CrewRejected("role_taken", f"Machine '{machine_id}' already has a member with this role.")
+
+
 def _apply_update(engine: Engine, tenant_id: str, member_id: str, changes: dict) -> dict:
     with Session(engine) as db:
         member = db.get(CrewMemberModel, member_id)
         if member is None or member.tenant_id != tenant_id or member.archived_at is not None:
             raise CrewRejected("member_not_found", f"Crew member '{member_id}' not found.")
+        before = (member.role_id, member.clearance_level, member.zone)
         for field, value in changes.items():
             setattr(member, field, value)
+        _check_assignments(db, member, *before)  # raising here rolls the update back
         db.commit()
         return {field: getattr(member, field) for field in _MEMBER_FIELDS}
 
