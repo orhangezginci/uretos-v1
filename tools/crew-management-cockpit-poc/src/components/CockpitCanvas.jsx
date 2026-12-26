@@ -193,6 +193,28 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     camera.inertia = 0.86
     camera.attachControl(canvas, true)
 
+    const setCameraForMode = (mode) => {
+      if (mode === "carousel") {
+        camera.beta = Math.PI / 2.28
+        camera.radius = 23.5
+      } else if (mode === "overlay") {
+        camera.beta = Math.PI / 3.1
+        camera.radius = 28
+      } else if (mode === "ring") {
+        camera.beta = Math.PI / 3.1
+        camera.radius = 26
+      } else if (mode === "unified") {
+        camera.beta = Math.PI / 3.1
+        camera.radius = 26
+      } else {
+        // zones
+        camera.beta = Math.PI / 3.1
+        camera.radius = 26
+      }
+    }
+
+    setCameraForMode(layoutMode)
+
     // Lighting
     const hemi = new HemisphericLight("hemi", new Vector3(0, 1, 0), scene)
     hemi.intensity = 0.72
@@ -541,6 +563,14 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         // base/frame visibility
       })
     }
+
+    // Wheel -> spin carousel
+    const onWheel = (e) => {
+      if (layoutMode !== "carousel") return
+      e.preventDefault()
+      targetCarouselAngleRef.current += e.deltaY * 0.0018
+    }
+    canvas.addEventListener("wheel", onWheel, { passive: false })
 
     // Pointer events
     scene.onPointerObservable.add((pi) => {

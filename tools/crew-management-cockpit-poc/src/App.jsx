@@ -151,6 +151,10 @@ export default function App() {
           <button
             className="btn-layout"
             title="Switch layout"
+            onClick={() => {
+              const modes = ["ring", "overlay", "zones", "unified", "carousel"]
+              setLayoutMode((m) => modes[(modes.indexOf(m) + 1) % modes.length])
+            }}
           >
             View: {layoutMode === "ring" ? "Ring" : layoutMode === "overlay" ? "Overlay Spike" : layoutMode === "carousel" ? "Carousel" : layoutMode === "unified" ? "KMU (1 Crew)" : "Zones"}
           </button>
