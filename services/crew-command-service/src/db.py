@@ -24,7 +24,7 @@ from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from crew_rules import CrewRejected, validate_new_member
+from crew_rules import CrewRejected, validate_new_member, validate_update
 from models import CrewMemberModel, LovModel
 
 log = logging.getLogger("crew-command-service.db")
@@ -166,4 +166,42 @@ def create_crew_member(tenant_id: str, data: dict) -> tuple[dict | None, str | N
 
     except Exception:
         log.exception("Creating a crew member failed for tenant '%s'", tenant_id)
+        return None, "Internal error.", "internal_error"
+
+_MEMBER_FIELDS = ("member_id", "name", "role_id", "clearance_level", "skills", "zone", "focus", "progress")
+
+
+def _apply_update(engine: Engine, tenant_id: str, member_id: str, changes: dict) -> dict:
+    with Session(engine) as db:
+        member = db.get(CrewMemberModel, member_id)
+        if member is None or member.tenant_id != tenant_id or member.archived_at is not None:
+            raise CrewRejected("member_not_found", f"Crew member '{member_id}' not found.")
+        for field, value in changes.items():
+            setattr(member, field, value)
+        db.commit()
+        return {field: getattr(member, field) for field in _MEMBER_FIELDS}
+
+
+def update_crew_member(tenant_id: str, member_id: str, data: dict) -> tuple[dict | None, str | None, str | None]:
+    """-> (member, error_reason, error_code). error_code: invalid_crew_member, member_not_found,
+    tenant_not_found, tenant_db_unreachable, internal_error."""
+    try:
+        changes = validate_update(data)
+        if "role_id" in changes and not role_exists(changes["role_id"]):
+            raise CrewRejected("invalid_crew_member", f"Unknown role_id: {changes['role_id']}")
+        member = run_in_tenant(tenant_id, lambda engine: _apply_update(engine, tenant_id, member_id, changes))
+        return member, None, None
+
+    except CrewRejected as e:
+        return None, e.reason, e.code
+
+    except TenantNotFound as e:
+        return None, str(e), "tenant_not_found"
+
+    except OperationalError:
+        log.exception("Tenant database not reachable for tenant '%s'", tenant_id)
+        return None, "Tenant database not reachable.", "tenant_db_unreachable"
+
+    except Exception:
+        log.exception("Updating crew member '%s' failed for tenant '%s'", member_id, tenant_id)
         return None, "Internal error.", "internal_error"
