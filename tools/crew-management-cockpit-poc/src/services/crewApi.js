@@ -1,5 +1,20 @@
 const API_BASE = "http://localhost:8888/api/v1"
 const TENANT_ID = "schwarzwald-metallwaren"
+const LOV_CACHE = { roleIdByName: null, loaded: false }
+
+export async function fetchRoleLov() {
+  if (LOV_CACHE.loaded && LOV_CACHE.roleIdByName) return LOV_CACHE.roleIdByName
+  const res = await fetch(`${API_BASE}/shopfloor/lov?lov_type=crew_role&lang=en`)
+  if (!res.ok) throw new Error(`lov HTTP ${res.status}`)
+  const data = await res.json()
+  const map = {}
+  ;(data.items || []).forEach((item) => {
+    map[item.value] = item.id
+  })
+  LOV_CACHE.roleIdByName = map
+  LOV_CACHE.loaded = true
+  return map
+}
 
 export async function fetchCrewMembers() {
   const res = await fetch(`${API_BASE}/crew?tenant_id=${encodeURIComponent(TENANT_ID)}`)

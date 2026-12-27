@@ -3,6 +3,7 @@ import {
   fetchCrewMembers,
   createCrewMember,
   updateCrewMember,
+  fetchRoleLov,
   subscribeCrewEvents,
 } from "./services/crewApi"
 import CockpitCanvas from "./components/CockpitCanvas"
@@ -22,6 +23,7 @@ export default function App() {
   const [eventLog, setEventLog] = useState([])
   const [eventCount, setEventCount] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [roleIdByName, setRoleIdByName] = useState({})
 
   useEffect(() => {
     let cancelled = false
@@ -40,6 +42,13 @@ export default function App() {
           setError(err.message)
           setStatus("Fehler beim Laden")
         }
+      }
+
+      try {
+        const roles = await fetchRoleLov()
+        if (!cancelled) setRoleIdByName(roles)
+      } catch (err) {
+        console.error("Role LOV load failed:", err)
       }
     }
 
@@ -273,41 +282,33 @@ export default function App() {
               <input
                 id="fc-name"
                 type="text"
-                defaultValue={m.name}
+                value={m.name || ""}
                 onChange={(e) => {
-                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, name: e.target.value } : x))
+                  const name = e.target.value
+                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, name } : x))
+                  updateCrewMember(m.member_id, { name }).catch((err) => {
+                    console.error("Name update failed:", err)
+                  })
                 }}
               />
               <select
                 id="fc-role"
-                defaultValue={m.role || ""}
+                value={m.role || ""}
                 onChange={(e) => {
-                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, role: e.target.value } : x))
+                  const roleName = e.target.value
+                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, role: roleName } : x))
+                  const roleId = roleIdByName[roleName]
+                  if (roleId !== undefined) {
+                    updateCrewMember(m.member_id, { role_id: roleId }).catch((err) => {
+                      console.error("Role update failed:", err)
+                    })
+                  }
                 }}
               >
                 <option value="">Select role…</option>
-                <option value="Material Handler">Material Handler</option>
-                <option value="Line Operator">Line Operator</option>
-                <option value="Setup Technician">Setup Technician</option>
-                <option value="Quality Inspector">Quality Inspector</option>
-                <option value="Quality Engineer">Quality Engineer</option>
-                <option value="CNC Machinist">CNC Machinist</option>
-                <option value="CNC Specialist">CNC Specialist</option>
-                <option value="5-Axis Lead">5-Axis Lead</option>
-                <option value="Lead Mfg. Engineer">Lead Mfg. Engineer</option>
-                <option value="Assembler">Assembler</option>
-                <option value="Automation Tech">Automation Tech</option>
-                <option value="Maintenance Tech">Maintenance Tech</option>
-                <option value="OPC UA Lead">OPC UA Lead</option>
-                <option value="OPC UA Trainee">OPC UA Trainee</option>
-                <option value="LOTO Master">LOTO Master</option>
-                <option value="Robotics Trainee">Robotics Trainee</option>
-                <option value="Tooling Trainee">Tooling Trainee</option>
-                <option value="Multi-Cell Float">Multi-Cell Float</option>
-                <option value="Shift Relief">Shift Relief</option>
-                <option value="Junior Relief">Junior Relief</option>
-                <option value="QA Float">QA Float</option>
-                <option value="Trainee">Trainee</option>
+                {Object.entries(roleIdByName).map(([name, id]) => (
+                  <option key={id} value={name}>{name}</option>
+                ))}
               </select>
             </div>
             <button className="fc-close" onClick={() => setFocusedId(null)}>✕</button>
@@ -374,16 +375,44 @@ export default function App() {
             </div>
           </div>
 
-          {/* Current Focus Progress */}
+          {/* Current Focus */}
           <div className="fc-section">
             <div className="fc-focus-row">
               <span className="fc-label-small">Current Focus</span>
-              <span className="fc-focus-pct">{m.progress || 0}%</span>
+              <input
+                id="fc-focus"
+                type="text"
+                value={m.focus || ""}
+                onChange={(e) => {
+                  const focus = e.target.value
+                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, focus } : x))
+                  updateCrewMember(m.member_id, { focus }).catch((err) => {
+                    console.error("Focus update failed:", err)
+                  })
+                }}
+              />
+            </div>
+            <div className="fc-progress-row">
+              <span className="fc-label-small">Progress</span>
+              <input
+                id="fc-progress"
+                type="number"
+                min="0"
+                max="100"
+                value={m.progress || 0}
+                onChange={(e) => {
+                  const progress = Number(e.target.value) || 0
+                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, progress } : x))
+                  updateCrewMember(m.member_id, { progress }).catch((err) => {
+                    console.error("Progress update failed:", err)
+                  })
+                }}
+              />
             </div>
             <div className="fc-progress-track">
               <div className="fc-progress-bar" style={{ width: `${Math.max(0, Math.min(100, m.progress || 0))}%` }} />
             </div>
-            <span className="fc-focus-label">{m.focus || ""}</span>
+            <span className="fc-focus-pct">{m.progress || 0}%</span>
           </div>
 
           <div className="fc-footer">
