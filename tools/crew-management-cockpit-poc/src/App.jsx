@@ -12,6 +12,50 @@ import "./App.css"
 
 const TENANT_ID = "schwarzwald-metallwaren"
 
+// Text field that saves on blur or Enter; Escape discards the edit.
+// onSave returns a promise. Afterwards the field shows the stored value again,
+// which is the old one if saving failed.
+function SavedInput({ value, onSave, ...props }) {
+  const [draft, setDraft] = useState(null) // null = not being edited
+  const draftRef = useRef(null)
+  const savingRef = useRef(null)
+
+  const change = (text) => {
+    draftRef.current = text
+    setDraft(text)
+  }
+
+  const commit = async () => {
+    const text = draftRef.current
+    if (text === null || text === savingRef.current) return
+    if (text !== String(value)) {
+      savingRef.current = text
+      await onSave(text)
+      savingRef.current = null
+    }
+    if (draftRef.current === text) change(null) // keep anything typed meanwhile
+  }
+
+  // Clicking another statue replaces the card before the field loses focus
+  const commitRef = useRef(commit)
+  commitRef.current = commit
+  useEffect(() => () => { commitRef.current() }, [])
+
+  return (
+    <input
+      {...props}
+      value={draft ?? value}
+      onChange={(e) => change(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return
+        if (e.key === "Escape") change(null)
+        if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur()
+      }}
+    />
+  )
+}
+
 export default function App() {
   const [members, setMembers] = useState([])
   const [status, setStatus] = useState("Lädt…")
@@ -30,11 +74,13 @@ export default function App() {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState(null)
+  const [saveError, setSaveError] = useState(null)
 
   // Never carry a half-confirmed delete over to another person's card
   useEffect(() => {
     setConfirmDelete(false)
     setDeleteError(null)
+    setSaveError(null)
   }, [focusedId])
 
   // Smooth HUD entrance: hide one frame, then fade/slide in
@@ -132,6 +178,18 @@ export default function App() {
       setStatus(`Erstellt: ${member.name}`)
     } catch (err) {
       setError(err.message)
+    }
+  }
+
+  // Saves the changed fields; the card keeps showing the old values until the server accepts them
+  async function saveMember(member, changes) {
+    setSaveError(null)
+    try {
+      const saved = await updateCrewMember(member.member_id, changes)
+      const stored = Object.fromEntries(Object.keys(changes).map((field) => [field, saved[field]]))
+      setMembers((prev) => prev.map((x) => x.member_id === member.member_id ? { ...x, ...stored } : x))
+    } catch (err) {
+      setSaveError(`${member.name} not saved: ${err.message}`)
     }
   }
 
@@ -303,6 +361,9 @@ export default function App() {
         </div>
       </div>
 
+      {/* Save failed after the card was closed */}
+      {saveError && !m && <div className="error-banner" role="alert">{saveError}</div>}
+
       {/* FOCUSED IN-PLACE INSPECTOR CARD */}
       {m && focusedId && (
         <aside
@@ -323,28 +384,17 @@ export default function App() {
                 <span id="fc-id">{m.member_id}</span>
                 <span className="fc-focused-badge">FOCUSED</span>
               </div>
-              <input
+              <SavedInput
+                key={`name-${m.member_id}`}
                 id="fc-name"
                 type="text"
                 value={m.name || ""}
-                onChange={(e) => {
-                  const name = e.target.value
-                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, name } : x))
-                  updateCrewMember(m.member_id, { name }).catch((err) => {
-                    console.error("Name update failed:", err)
-                  })
-                }}
+                onSave={(text) => saveMember(m, { name: text })}
               />
               <select
                 id="fc-role"
                 value={m.role_id ?? ""}
-                onChange={(e) => {
-                  const role_id = Number(e.target.value)
-                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, role_id } : x))
-                  updateCrewMember(m.member_id, { role_id }).catch((err) => {
-                    console.error("Role update failed:", err)
-                  })
-                }}
+                onChange={(e) => saveMember(m, { role_id: Number(e.target.value) })}
               >
                 <option value="" disabled>Select role…</option>
                 {Object.entries(roleIdByName).map(([name, id]) => (
@@ -373,11 +423,7 @@ export default function App() {
                       : {}
                   }
                   onClick={() => {
-                    if (m.zone !== z.key) {
-                      updateCrewMember(m.member_id, { zone: z.key }).then(() => {
-                        setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, zone: z.key } : x))
-                      })
-                    }
+                    if (m.zone !== z.key) saveMember(m, { zone: z.key })
                   }}
                 >
                   {z.label.replace("On ", "")}
@@ -395,9 +441,7 @@ export default function App() {
                   key={l}
                   className={`fc-lvl-btn ${m.clearance_level === l ? "active" : ""}`}
                   onClick={() => {
-                    updateCrewMember(m.member_id, { clearance_level: l }).then(() => {
-                      setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, clearance_level: l } : x))
-                    })
+                    if (m.clearance_level !== l) saveMember(m, { clearance_level: l })
                   }}
                 >
                   L{l}
@@ -420,33 +464,25 @@ export default function App() {
           <div className="fc-section">
             <div className="fc-focus-row">
               <span className="fc-label-small">Current Focus</span>
-              <input
+              <SavedInput
+                key={`focus-${m.member_id}`}
                 id="fc-focus"
                 type="text"
                 value={m.focus || ""}
-                onChange={(e) => {
-                  const focus = e.target.value
-                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, focus } : x))
-                  updateCrewMember(m.member_id, { focus }).catch((err) => {
-                    console.error("Focus update failed:", err)
-                  })
-                }}
+                onSave={(text) => saveMember(m, { focus: text.trim() || null })}
               />
             </div>
             <div className="fc-progress-row">
               <span className="fc-label-small">Progress</span>
-              <input
+              <SavedInput
+                key={`progress-${m.member_id}`}
                 id="fc-progress"
                 type="number"
                 min="0"
                 max="100"
                 value={m.progress || 0}
-                onChange={(e) => {
-                  const progress = Number(e.target.value) || 0
-                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, progress } : x))
-                  updateCrewMember(m.member_id, { progress }).catch((err) => {
-                    console.error("Progress update failed:", err)
-                  })
+                onSave={async (text) => {
+                  if (text !== "") await saveMember(m, { progress: Number(text) }) // empty = keep the old value
                 }}
               />
             </div>
@@ -460,6 +496,10 @@ export default function App() {
             <span className="fc-draft-hint">Auto-persisted live</span>
             <span className="fc-saved-badge">No Save Button</span>
           </div>
+
+          {saveError && (
+            <span role="alert" style={{ fontSize: 11, color: "#F85149", overflowWrap: "anywhere" }}>{saveError}</span>
+          )}
 
           {/* Delete with confirmation */}
           <div className="fc-section">
