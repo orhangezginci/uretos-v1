@@ -32,8 +32,9 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   const carouselAngleRef = useRef(0)
   const targetCarouselAngleRef = useRef(0)
   const zonePlatesRef = useRef(new Map())
-  const wobblingIdRef = useRef(null)
   const wobbleRefs = new Map()
+  const pointerDownRef = useRef({ cid: null, x: 0, y: 0, t: 0 })
+  const DRAG_THRESHOLD_PX = 8
 
   // Refs for values that change during interaction, so the effect does not rebuild
   const crewRef = useRef(crew)
@@ -472,8 +473,9 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         const isFilteredOut = !filterMatch && !highlight && m.member_id !== draggingIdRef.current
         const isLucid = (isHovering && !highlight && m.member_id !== draggingIdRef.current) || isDraftStage
 
-        // Wobble only the clicked statue while it is focused (HUD open)
-        if (m.member_id === wobblingIdRef.current) {
+        // Wobble only the statue whose HUD is open
+        const isWobbling = m.member_id === focusedIdRef.current && focusedIdRef.current !== null
+        if (isWobbling) {
           startWobble(m.member_id, obj.root)
         } else {
           stopWobble(m.member_id)
@@ -532,23 +534,33 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         if (pick && pick.hit && pick.pickedMesh && pick.pickedMesh.metadata && pick.pickedMesh.metadata.crewId) {
           const cid = pick.pickedMesh.metadata.crewId
           if (onStatueClickRef.current) onStatueClickRef.current(cid)
-          wobblingIdRef.current = cid
-          startWobble(cid, statuesRef.current.get(cid)?.root)
-          draggingIdRef.current = cid
-          camera.detachControl(canvas)
           const obj = statuesRef.current.get(cid)
-          if (obj) obj.root.position.y = 0.85
-          hoverZoneKeyRef.current = null
+          if (obj) startWobble(cid, obj.root)
+          pointerDownRef.current = { cid, x: pi.event.clientX, y: pi.event.clientY, t: performance.now() }
+          camera.detachControl(canvas)
           pi.skipOnPointerObservable = true
         }
       } else if (pi.type === PointerEventTypes.POINTERMOVE) {
-        if (!draggingIdRef.current) return
-        const pt = getGroundPoint()
-        if (pt) {
-          const obj = statuesRef.current.get(draggingIdRef.current)
-          if (obj) obj.root.position.set(pt.x, 0.85, pt.z)
-          const zone = detectZoneAt(pt)
-          hoverZoneKeyRef.current = zone
+        const pd = pointerDownRef.current
+        if (!pd.cid) return
+        const dx = Math.abs(pi.event.clientX - pd.x)
+        const dy = Math.abs(pi.event.clientY - pd.y)
+        const dt = performance.now() - pd.t
+        // Only start dragging after moving past the threshold (so a pure click stays a focus click)
+        if (!draggingIdRef.current && (dx > DRAG_THRESHOLD_PX || dy > DRAG_THRESHOLD_PX) && dt > 80) {
+          draggingIdRef.current = pd.cid
+          const obj = statuesRef.current.get(pd.cid)
+          if (obj) obj.root.position.y = 0.85
+          hoverZoneKeyRef.current = null
+        }
+        if (draggingIdRef.current) {
+          const pt = getGroundPoint()
+          if (pt) {
+            const obj = statuesRef.current.get(draggingIdRef.current)
+            if (obj) obj.root.position.set(pt.x, 0.85, pt.z)
+            const zone = detectZoneAt(pt)
+            hoverZoneKeyRef.current = zone
+          }
         }
       } else if (pi.type === PointerEventTypes.POINTERUP) {
         if (draggingIdRef.current) {
@@ -560,6 +572,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           hoverZoneKeyRef.current = null
           camera.attachControl(canvas, true)
         }
+        pointerDownRef.current = { cid: null, x: 0, y: 0, t: 0 }
       }
     })
 
