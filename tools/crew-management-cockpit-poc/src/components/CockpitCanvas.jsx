@@ -345,20 +345,21 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     const startWobble = (memberId, root) => {
       if (wobbleRefs.has(memberId)) return
       const startY = root.position.y
-      let anim = null
+      const cancelled = { value: false }
       const tick = () => {
+        if (cancelled.value) return
         const t = performance.now() * 0.005
         root.position.y = startY + Math.sin(t * 4) * 0.12
         root.rotation.z = Math.sin(t * 3) * 0.06
-        anim = requestAnimationFrame(tick)
+        requestAnimationFrame(tick)
       }
       tick()
-      wobbleRefs.set(memberId, anim)
+      wobbleRefs.set(memberId, cancelled)
     }
     const stopWobble = (memberId) => {
-      const anim = wobbleRefs.get(memberId)
-      if (anim) {
-        cancelAnimationFrame(anim)
+      const cancelled = wobbleRefs.get(memberId)
+      if (cancelled) {
+        cancelled.value = true
         wobbleRefs.delete(memberId)
       }
     }
