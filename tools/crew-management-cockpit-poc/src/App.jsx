@@ -69,11 +69,21 @@ function applyCrewEvent(members, { event, member }) {
     : [...members, member]
 }
 
+const isComplete = (draft) => Boolean(draft?.name.trim() && draft.role_id)
+
 export default function App() {
   const [members, setMembers] = useState([])
   const membersRef = useRef(members)
   membersRef.current = members
   const skillQueueRef = useRef(Promise.resolve())
+  // A new person exists only in the cockpit until name and role are set
+  const [draft, setDraft] = useState(null)
+  const draftRef = useRef(null)
+  const draftNumberRef = useRef(0)
+  const [creating, setCreating] = useState(false)
+  const creatingRef = useRef(false)
+  const [joined, setJoined] = useState(null) // { draftId, memberId } of the draft saved last
+  const joinedRef = useRef(null)
   const [status, setStatus] = useState("Lädt…")
   const [error, setError] = useState(null)
   const [searchQuery, setSearchQuery] = useState("")
@@ -205,26 +215,85 @@ export default function App() {
     setFocusedId(carouselMembers[(start + direction + count) % count].member_id)
   }
 
-  async function handleCreate() {
-    try {
-      const member = await createCrewMember({
-        name: "Neue Person",
-        role_id: 102,
+  function changeDraft(next) {
+    draftRef.current = next
+    setDraft(next)
+  }
+
+  // Beams a new person in on the podium; nothing is stored yet
+  function handleCreate() {
+    if (!draftRef.current) {
+      changeDraft({
+        member_id: `draft-${++draftNumberRef.current}`,
+        name: "",
+        role_id: null,
         clearance_level: 1,
         skills: [],
         zone: "available",
         focus: "Onboarding",
         progress: 0,
       })
-      setMembers((prev) => applyCrewEvent(prev, { event: "created", member })) // the live event may be first
-      setStatus(`Erstellt: ${member.name}`)
-    } catch (err) {
-      setError(err.message)
+      setLayoutMode("ring")
+      cameraControlsRef.current?.reset()
+    }
+    setFocusedId(draftRef.current.member_id)
+    if (!Object.keys(roleIdByName).length) {
+      fetchRoleLov().then(setRoleIdByName).catch((err) => setSaveError(`Roles not loaded: ${err.message}`))
     }
   }
 
+  function discardDraft() {
+    const id = draftRef.current.member_id
+    changeDraft(null)
+    setFocusedId((current) => (current === id ? null : current))
+  }
+
+  // Stores the draft once it has a name and a role; it then joins the crew
+  async function createFromDraft() {
+    const sent = draftRef.current
+    if (creatingRef.current || !isComplete(sent)) return
+    creatingRef.current = true
+    setCreating(true)
+    setSaveError(null)
+    try {
+      const { member_id: draftId, ...fields } = sent
+      const member = await createCrewMember(fields)
+      const latest = draftRef.current
+      const changedMeanwhile = Object.fromEntries(
+        Object.keys(fields).filter((field) => latest[field] !== sent[field]).map((field) => [field, latest[field]])
+      )
+      joinedRef.current = { draftId, memberId: member.member_id }
+      // flushSync: queued skill changes must see the new member
+      flushSync(() => {
+        setJoined(joinedRef.current)
+        changeDraft(null)
+        setMembers((prev) => applyCrewEvent(prev, { event: "created", member })) // the live event may be first
+        setFocusedId((id) => (id === draftId ? member.member_id : id))
+        setStatus(`Erstellt: ${member.name}`)
+      })
+      if (Object.keys(changedMeanwhile).length) await saveMember(member, changedMeanwhile)
+    } catch (err) {
+      setSaveError(`${sent.name} not created: ${err.message}`)
+    } finally {
+      creatingRef.current = false
+      setCreating(false)
+    }
+  }
+
+  // Finds a person by id; an id from before a draft was saved leads to the stored member
+  function findPerson(id) {
+    if (draftRef.current?.member_id === id) return draftRef.current
+    const memberId = joinedRef.current?.draftId === id ? joinedRef.current.memberId : id
+    return membersRef.current.find((x) => x.member_id === memberId)
+  }
+
   // Saves the changed fields; the card keeps showing the old values until the server accepts them
-  async function saveMember(member, changes) {
+  async function saveMember(person, changes) {
+    const member = findPerson(person.member_id) || person
+    if (member === draftRef.current) {
+      changeDraft({ ...member, ...changes })
+      return createFromDraft()
+    }
     setSaveError(null)
     try {
       const saved = await updateCrewMember(member.member_id, changes)
@@ -241,7 +310,7 @@ export default function App() {
   // Skills are stored as one list, so changes run one after another, each on the latest list
   function changeSkills(memberId, change) {
     skillQueueRef.current = skillQueueRef.current.then(async () => {
-      const member = membersRef.current.find((x) => x.member_id === memberId)
+      const member = findPerson(memberId)
       if (!member) return
       const skills = member.skills || []
       const next = change(skills)
@@ -277,7 +346,10 @@ export default function App() {
     }
   }
 
-  const m = members.find((x) => x.member_id === focusedId)
+  const isDraft = draft !== null && draft.member_id === focusedId
+  const m = isDraft ? draft : members.find((x) => x.member_id === focusedId)
+  // The card's fields keep their focus and typed text when the draft becomes a member
+  const cardKey = joined && joined.memberId === m?.member_id ? joined.draftId : m?.member_id
 
   // Keep the whole card inside the window; its height changes with skills and messages
   const cardRef = useRef(null)
@@ -293,6 +365,8 @@ export default function App() {
       {/* FULL-SCREEN BABYLON CANVAS */}
       <CockpitCanvas
         crew={members}
+        draft={draft}
+        joined={joined}
         focusedId={focusedId}
         layoutMode={layoutMode}
         matchingIds={matchingIds}
@@ -461,7 +535,7 @@ export default function App() {
           ref={cardRef}
           className="focused-card flex"
           style={{
-            left: Math.min(window.innerWidth - 340, Math.max(0, hudPos.x + 20)),
+            left: Math.min(window.innerWidth - 340, Math.max(0, (hudPos.x || 0) + 20)),
             maxHeight: "100vh",
             overflowY: "auto",
             opacity: hudVisible ? 1 : 0,
@@ -473,13 +547,16 @@ export default function App() {
             <div className="fc-meta">
               <div className="fc-id-row">
                 <span className="fc-dot pulse-live"></span>
-                <span id="fc-id">{m.member_id}</span>
-                <span className="fc-focused-badge">FOCUSED</span>
+                <span id="fc-id">{isDraft ? "New person" : m.member_id}</span>
+                <span className="fc-focused-badge">{isDraft ? "DRAFT" : "FOCUSED"}</span>
               </div>
               <SavedInput
-                key={`name-${m.member_id}`}
+                key={`name-${cardKey}`}
                 id="fc-name"
                 type="text"
+                aria-label="Name"
+                placeholder="Name"
+                autoFocus={isDraft}
                 value={m.name || ""}
                 onSave={(text) => saveMember(m, { name: text })}
               />
@@ -562,7 +639,7 @@ export default function App() {
               ))}
             </div>
             <SavedInput
-              key={`skill-${m.member_id}`}
+              key={`skill-${cardKey}`}
               id="fc-skill-add"
               type="text"
               aria-label="Add skill"
@@ -582,7 +659,7 @@ export default function App() {
             <div className="fc-focus-row">
               <span className="fc-label-small">Current Focus</span>
               <SavedInput
-                key={`focus-${m.member_id}`}
+                key={`focus-${cardKey}`}
                 id="fc-focus"
                 type="text"
                 value={m.focus || ""}
@@ -592,7 +669,7 @@ export default function App() {
             <div className="fc-progress-row">
               <span className="fc-label-small">Progress</span>
               <SavedInput
-                key={`progress-${m.member_id}`}
+                key={`progress-${cardKey}`}
                 id="fc-progress"
                 type="number"
                 min="0"
@@ -610,8 +687,16 @@ export default function App() {
           </div>
 
           <div className="fc-footer">
-            <span className="fc-draft-hint">Auto-persisted live</span>
-            <span className="fc-saved-badge">No Save Button</span>
+            {isDraft ? (
+              <span className="fc-draft-hint">
+                {creating ? "Joining the crew…" : `Name ${m.name.trim() ? "✓" : "○"} • Role ${m.role_id ? "✓" : "○"} → joins the crew`}
+              </span>
+            ) : (
+              <>
+                <span className="fc-draft-hint">Auto-persisted live</span>
+                <span className="fc-saved-badge">No Save Button</span>
+              </>
+            )}
           </div>
 
           {saveError && (
@@ -620,7 +705,21 @@ export default function App() {
 
           {/* Delete with confirmation */}
           <div className="fc-section">
-            {confirmDelete ? (
+            {isDraft ? (
+              <>
+                {saveError && isComplete(m) && (
+                  <button className="fc-zone-btn" disabled={creating} onClick={createFromDraft}>Try again</button>
+                )}
+                <button
+                  className="fc-zone-btn"
+                  style={{ borderColor: "rgba(248, 81, 73, 0.4)", color: "#F85149" }}
+                  disabled={creating}
+                  onClick={discardDraft}
+                >
+                  Discard draft
+                </button>
+              </>
+            ) : confirmDelete ? (
               <>
                 <span style={{ fontSize: 12, color: "#E6EFF4", overflowWrap: "anywhere" }}>Delete {m.name}?</span>
                 <div style={{ display: "flex", gap: 6 }}>

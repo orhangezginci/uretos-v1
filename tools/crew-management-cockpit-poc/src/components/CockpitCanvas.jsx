@@ -26,6 +26,9 @@ const ZONES = {
 // Default camera for all views; its distance counts as 100% zoom
 const CAMERA = { alpha: Math.PI / 2, beta: Math.PI / 3.1, radius: 26, target: [0, 0.8, 0] }
 const ZOOM_STEP = 3.5
+const PODIUM = [0, 0.42, 0] // where a draft stands until it joins the crew
+const BEAM_IN_MS = 1400
+const HOLO_BEAM_ALPHA = 0.11
 const HOVER_HEIGHT = 3.9 // overlay and carousel
 const carouselRadiusFor = (count) => Math.max(9.8, count * 0.48)
 
@@ -49,11 +52,9 @@ function drawName(texture, name) {
   texture.update()
 }
 
-export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", matchingIds, onStatueClick, onFocusedScreenPos, onZoomChange, cameraControlsRef }) {
+export default function CockpitCanvas({ crew = [], draft = null, joined = null, focusedId = null, layoutMode = "ring", matchingIds, onStatueClick, onFocusedScreenPos, onZoomChange, cameraControlsRef }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
-  const draggingIdRef = useRef(null)
-  const hoverZoneKeyRef = useRef(null)
   const carouselAngleRef = useRef(0)
   const targetCarouselAngleRef = useRef(0)
   const zonePlatesRef = useRef(new Map())
@@ -63,6 +64,10 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   // Refs for values that change during interaction, so the effect does not rebuild
   const crewRef = useRef(crew)
   crewRef.current = crew
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const joinedRef = useRef(joined) // { draftId, memberId } of the draft saved last
+  joinedRef.current = joined
   const focusedIdRef = useRef(focusedId)
   focusedIdRef.current = focusedId
   const layoutModeRef = useRef(layoutMode)
@@ -340,7 +345,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     holoBeam.parent = emitterGroup
     const holoBeamMat = new StandardMaterial("holoBeamMat", scene)
     holoBeamMat.emissiveColor = Color3.FromHexString("#18C4D8")
-    holoBeamMat.alpha = 0.11
+    holoBeamMat.alpha = HOLO_BEAM_ALPHA
     holoBeamMat.backFaceCulling = false
     holoBeam.material = holoBeamMat
 
@@ -387,8 +392,34 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     // Layout all statues
     const layoutCrew = () => {
+      const draft = draftRef.current
+      const people = draft ? [...crewRef.current, draft] : crewRef.current
+
+      // A saved draft keeps its statue, which now walks from the podium to its place
+      const joined = joinedRef.current
+      const joinedStatue = joined && draft?.member_id !== joined.draftId && statuesRef.current.get(joined.draftId)
+      if (joinedStatue) {
+        const early = statuesRef.current.get(joined.memberId) // the live event may be first
+        if (early) {
+          stopWobble(joined.memberId)
+          early.root.dispose(false, true)
+        }
+        statuesRef.current.delete(joined.draftId)
+        statuesRef.current.set(joined.memberId, joinedStatue)
+        joinedStatue.root.getChildMeshes().forEach((mesh) => {
+          if (mesh.metadata?.crewId) mesh.metadata = { crewId: joined.memberId }
+        })
+        joinedStatue.joining = true
+        if (lastFocusedIdRef.current === joined.draftId && focusedIdRef.current === joined.memberId) {
+          lastFocusedIdRef.current = joined.memberId // the open card stays where it is
+          if (layoutModeRef.current === "carousel") {
+            rotateCarouselTo(crewRef.current.findIndex((m) => m.member_id === joined.memberId))
+          }
+        }
+      }
+
       // Remove statues of deleted members (materials and label texture belong to one statue only)
-      const currentIds = new Set(crewRef.current.map((m) => m.member_id))
+      const currentIds = new Set(people.map((m) => m.member_id))
       statuesRef.current.forEach((obj, id) => {
         if (currentIds.has(id)) return
         stopWobble(id)
@@ -401,8 +432,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       const spacingX = 2.65
       const spacingZ = 2.55
       const rowsUnified = Math.ceil(crewRef.current.length / colsUnified)
-      const ringMembers = crewRef.current.filter((c) => c.member_id !== draggingIdRef.current)
-      const crowdRadius = Math.max(9.8, ringMembers.length * 0.46)
+      const crowdRadius = Math.max(9.8, crewRef.current.length * 0.46)
       const carouselRadius = carouselRadiusFor(crewRef.current.length)
 
       const lucidHoverMode = layoutModeRef.current === "overlay" || layoutModeRef.current === "carousel"
@@ -411,14 +441,21 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       const breath = Math.sin(timeSec * 0.9) * 0.08
 
       let ringIdx = 0
+      let beamIn = 1 // 0 = the draft starts to appear, 1 = it stands on the podium
 
-      crewRef.current.forEach((m) => {
+      people.forEach((m) => {
+        const isDraft = m === draft
         const zoneKey = m.zone || "available"
         counts[zoneKey] += 1
         let obj = statuesRef.current.get(m.member_id)
         if (!obj) {
           obj = createStatue(m, scene)
           statuesRef.current.set(m.member_id, obj)
+          if (isDraft) obj.beamStart = performance.now()
+        }
+        if (isDraft) {
+          const t = Math.min(1, (performance.now() - obj.beamStart) / BEAM_IN_MS)
+          beamIn = 1 - (1 - t) ** 3
         }
 
         let pos
@@ -426,11 +463,12 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         let isFrontCarousel = false
         let isHovering = false
 
-        if (m.member_id === draggingIdRef.current && (layoutModeRef.current === "ring" || layoutModeRef.current === "overlay")) {
-          pos = new Vector3(0, 0.42, 0)
-          rotY = Math.PI
+        if (isDraft) {
+          pos = new Vector3(...PODIUM)
+          pos.y += (1 - beamIn) * 2.2
+          rotY = Math.PI * (1 + (1 - beamIn) * 4)
         } else if (layoutModeRef.current === "overlay") {
-          const step = (Math.PI * 2) / Math.max(1, ringMembers.length)
+          const step = (Math.PI * 2) / Math.max(1, crewRef.current.length)
           const angle = ringIdx * step
           ringIdx += 1
           const bob = Math.sin(timeSec + ringIdx * 0.6) * 0.18
@@ -438,7 +476,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           rotY = -angle - Math.PI / 2
           isHovering = true
         } else if (layoutModeRef.current === "ring") {
-          const step = (Math.PI * 2) / Math.max(1, ringMembers.length)
+          const step = (Math.PI * 2) / Math.max(1, crewRef.current.length)
           const angle = ringIdx * step
           ringIdx += 1
           pos = new Vector3(Math.cos(angle) * crowdRadius, 0, Math.sin(angle) * crowdRadius)
@@ -474,50 +512,48 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           pos = new Vector3(z.cx + ox2 + c2 * sx, 0, z.cz + oz2 + r2 * sz)
         }
 
-        if (m.member_id !== draggingIdRef.current) {
-          obj.root.position.x += (pos.x - obj.root.position.x) * 0.22
-          obj.root.position.z += (pos.z - obj.root.position.z) * 0.22
-          obj.root.position.y += (pos.y - obj.root.position.y) * 0.22
-        } else {
+        if (isDraft) {
           obj.root.position.copyFrom(pos)
+          obj.root.scaling.setAll(1.18 * (0.3 + 0.7 * beamIn))
+        } else {
+          const pace = obj.joining ? 1 - Math.exp(-engine.getDeltaTime() * 0.004) : 0.22
+          obj.root.position.addInPlace(pos.subtract(obj.root.position).scale(pace))
+          const curScale = obj.root.scaling.x
+          obj.root.scaling.setAll(curScale + (1 - curScale) * 0.14)
+          if (obj.joining && Vector3.Distance(obj.root.position, pos) < 0.05) obj.joining = false
         }
-
-        const targetScale = m.member_id === draggingIdRef.current ? 1.18 : 1.0
-        const curScale = obj.root.scaling.x
-        const nextScale = curScale + (targetScale - curScale) * 0.14
-        obj.root.scaling.setAll(nextScale)
         obj.root.rotation.y = rotY
 
         const col = Color3.FromHexString(ZONES[zoneKey].color)
         const focused = m.member_id === focusedIdRef.current
         const highlight =
           focused ||
-          m.member_id === draggingIdRef.current ||
           isFrontCarousel ||
-          m.member_id === draggingIdRef.current
+          isDraft
 
         obj.ringMat.emissiveColor = highlight
           ? Color3.FromHexString("#18C4D8")
           : col
 
         const filterMatch = matchingIdsRef.current?.has(m.member_id) ?? true
-        const isFilteredOut = !filterMatch && !focused // the open card's statue stays visible
+        const isFilteredOut = !filterMatch && !focused && !isDraft // the open card's statue stays visible
 
         // Wobble only the statue whose HUD is open; stop immediately when HUD closes
-        const isWobbling = m.member_id === focusedIdRef.current && focusedIdRef.current !== null
+        const isWobbling = focused && !isDraft && !obj.joining
         if (isWobbling) {
           startWobble(m.member_id, obj.root)
         } else {
           stopWobble(m.member_id)
         }
 
-        if (obj.labelName !== m.name) {
-          drawName(obj.labelTexture, m.name || "")
-          obj.labelName = m.name
+        const labelName = m.name || (isDraft ? "New person" : "")
+        if (obj.labelName !== labelName) {
+          drawName(obj.labelTexture, labelName)
+          obj.labelName = labelName
         }
         obj.label.visibility = isFilteredOut ? 0.16 : 1
 
-        const alpha = isFilteredOut ? 0.16 : 1
+        const alpha = isFilteredOut ? 0.16 : isDraft ? beamIn : 1
         obj.statueMat.alpha = alpha
         obj.plinthMat.alpha = alpha
         obj.ringMat.alpha = alpha
@@ -525,19 +561,16 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         obj.dropBeamMat.emissiveColor = highlight ? Color3.FromHexString("#18C4D8") : col
       })
 
-      // Update zone plate highlights
+      // Zone plates show in the zones view only
       Object.values(ZONES).forEach((z) => {
         const plateObj = zonePlatesRef.current.get(z.key)
         if (!plateObj) return
-        const isHover = draggingIdRef.current && hoverZoneKeyRef.current === z.key
-        plateObj.mat.emissiveColor = isHover
-          ? Color3.FromHexString(z.color).scale(0.55)
-          : plateObj.col.scale(0.18)
-        plateObj.mat.alpha = isHover ? 0.85 : layoutModeRef.current === "zones" ? 0.55 : 0.0
+        plateObj.mat.alpha = layoutModeRef.current === "zones" ? 0.55 : 0.0
       })
 
-      // Podium visibility: ring + carousel only
-      emitterGroup.setEnabled(layoutModeRef.current === "ring" || layoutModeRef.current === "carousel")
+      // Podium visibility: ring + carousel, and wherever a draft stands on it
+      emitterGroup.setEnabled(layoutModeRef.current === "ring" || layoutModeRef.current === "carousel" || !!draft)
+      holoBeamMat.alpha = HOLO_BEAM_ALPHA + (draft ? 0.08 + 0.4 * (1 - beamIn) : 0)
       if (emitterGroup.isEnabled()) {
         emitterRing.rotation.y += 0.015
         holoBeam.rotation.y -= 0.012
@@ -568,8 +601,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       const cid = pi.pickInfo?.pickedMesh?.metadata?.crewId
       if (!cid) return
       if (onStatueClickRef.current) onStatueClickRef.current(cid)
-      const obj = statuesRef.current.get(cid)
-      if (obj) startWobble(cid, obj.root)
     })
 
     // Render loop
@@ -596,12 +627,15 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       if (focusedIdNow !== lastFocusedIdRef.current) {
         lastFocusedIdRef.current = focusedIdNow
         if (focusedIdNow && onFocusedScreenPosRef.current) {
-          const focused = crewRef.current.find((m) => m.member_id === focusedIdNow)
+          const isDraft = draftRef.current?.member_id === focusedIdNow
+          const focused = isDraft ? draftRef.current : crewRef.current.find((m) => m.member_id === focusedIdNow)
           if (focused) {
             const obj = statuesRef.current.get(focused.member_id)
             if (obj) {
               const worldPos = obj.root.position.clone()
-              if (layoutModeRef.current === "carousel") {
+              if (isDraft) {
+                worldPos.set(...PODIUM)
+              } else if (layoutModeRef.current === "carousel") {
                 // The statue is about to turn to the front: place the card there
                 rotateCarouselTo(crewRef.current.indexOf(focused))
                 const radius = carouselRadiusFor(crewRef.current.length)
@@ -611,10 +645,10 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
               const rw = engine.getRenderWidth()
               const rh = engine.getRenderHeight()
               const vp = camera.viewport.toGlobal(rw, rh)
-              const proj = Vector3.Project(worldPos, Matrix.Identity(), scene.getTransformMatrix(), vp)
+              const proj = Vector3.Project(worldPos, Matrix.Identity(), camera.getViewMatrix().multiply(camera.getProjectionMatrix()), vp)
               if (proj.z >= 0 && proj.z <= 1) {
                 onFocusedScreenPos({
-                  x: (proj.x / rw) * window.innerWidth,
+                  x: (proj.x / rw) * window.innerWidth + (isDraft ? 80 : 0), // keep the podium visible
                   y: (proj.y / rh) * window.innerHeight,
                   visible: true,
                 })
