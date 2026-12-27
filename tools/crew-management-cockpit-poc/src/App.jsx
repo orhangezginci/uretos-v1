@@ -317,21 +317,18 @@ export default function App() {
               />
               <select
                 id="fc-role"
-                value={m.role || ""}
+                value={m.role_id ?? ""}
                 onChange={(e) => {
-                  const roleName = e.target.value
-                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, role: roleName } : x))
-                  const roleId = roleIdByName[roleName]
-                  if (roleId !== undefined) {
-                    updateCrewMember(m.member_id, { role_id: roleId }).catch((err) => {
-                      console.error("Role update failed:", err)
-                    })
-                  }
+                  const role_id = Number(e.target.value)
+                  setMembers((prev) => prev.map((x) => x.member_id === m.member_id ? { ...x, role_id } : x))
+                  updateCrewMember(m.member_id, { role_id }).catch((err) => {
+                    console.error("Role update failed:", err)
+                  })
                 }}
               >
-                <option value="">Select role…</option>
+                <option value="" disabled>Select role…</option>
                 {Object.entries(roleIdByName).map(([name, id]) => (
-                  <option key={id} value={name}>{name}</option>
+                  <option key={id} value={id}>{name}</option>
                 ))}
               </select>
             </div>
