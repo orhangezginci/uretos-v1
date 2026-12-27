@@ -34,6 +34,26 @@ class CrewMemberModel(Base):
     )
 
 
+class CrewAssignmentModel(Base):
+    """Who works on which machine. A member can have several machines."""
+
+    __tablename__ = "crew_assignments"
+
+    member_id = Column(String(36), primary_key=True)
+    machine_id = Column(String(255), primary_key=True)
+    tenant_id = Column(String(255), nullable=False)
+
+
+class MachineRequirementModel(Base):
+    """What a machine demands of its crew. No row means level 1."""
+
+    __tablename__ = "crew_machine_requirements"
+
+    machine_id = Column(String(255), primary_key=True)
+    tenant_id = Column(String(255), nullable=False)
+    min_clearance_level = Column(Integer, nullable=False)
+
+
 class LovModel(Base):
     """READ ONLY: the `lov` table lives in system_db and belongs to lov-command-service."""
 

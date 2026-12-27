@@ -49,7 +49,7 @@ def _add_cors_headers(response):
     """Allow the crew cockpit POC (and other same-origin UI clients) to call this API."""
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Accept"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
     return response
 
 
@@ -127,7 +127,7 @@ def list_crew():
         status = ERROR_STATUS.get(data.get("error_code"), 500)
         return jsonify({"error": data.get("reason"), "error_code": data.get("error_code")}), status
 
-    return jsonify({"members": data["members"]}), 200
+    return jsonify({"members": data["members"], "requirements": data.get("requirements", [])}), 200
 
 
 @app.route("/api/v1/crew", methods=["POST"])

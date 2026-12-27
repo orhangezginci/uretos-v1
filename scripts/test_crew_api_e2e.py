@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -23,6 +24,8 @@ action, tenant, name = sys.argv[1:4]
 with get_tenant_engine(tenant).begin() as conn:
     if action == "delete":
         conn.execute(text("DELETE FROM crew_members WHERE name = :n"), {"n": name})
+    elif action == "delete_requirement":
+        conn.execute(text("DELETE FROM crew_machine_requirements WHERE machine_id = :n"), {"n": name})
     elif action == "archived":
         rows = conn.execute(text("SELECT archived_at IS NOT NULL FROM crew_members WHERE name = :n"), {"n": name})
         print(json.dumps([r[0] for r in rows]))
@@ -35,7 +38,7 @@ with get_tenant_engine(tenant).begin() as conn:
 def db(action, name):
     command = ["docker", "compose", "exec", "-T", "crew-command-service", "python", "-c", DB_CODE, action, TENANT, name]
     out = subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
-    return json.loads(out.splitlines()[-1]) if action != "delete" else None
+    return json.loads(out.splitlines()[-1]) if not action.startswith("delete") else None
 
 
 def post(payload):
@@ -74,6 +77,22 @@ def delete(member_id):
         return error.code, json.load(error)
 
 
+def send(method, path, body=None):
+    """-> (status, answer, headers)"""
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(f"{URL}{path}", data, {"Content-Type": "application/json"}, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read() or b"{}"), response.headers
+    except urllib.error.HTTPError as error:
+        return error.code, json.load(error), error.headers
+
+
+def all_machine_ids():
+    with urllib.request.urlopen(f"http://localhost:8888/api/v1/shopfloor?tenant_id={TENANT}", timeout=30) as response:
+        return [m["machine_id"] for box in json.load(response)["boxes"] for m in box["machines"]]
+
+
 failed = 0
 
 
@@ -86,6 +105,8 @@ def check(label, ok, detail):
 run = uuid.uuid4().hex[:8]
 valid_name, invalid_name = f"E2E Valid {run}", f"E2E Invalid {run}"
 unknown_name = f"E2E Unknown {run}"
+second_name = f"E2E Second {run}"
+test_requirement = None  # machine whose test level has to be removed again
 member = {"tenant_id": TENANT, "role_id": 102, "clearance_level": 2, "skills": ["CNC"]}
 
 try:
@@ -136,6 +157,50 @@ try:
     status, body = patch("CR-UNKNOWN", {"clearance_level": 2})
     check("PATCH of an unknown member returns 404", status == 404 and body.get("error_code") == "member_not_found", f"{status} {body.get('error_code')}")
 
+    # --- Machines: one member on several machines, several members on one machine ---
+    status, body = get_list(TENANT)
+    check("new member has no machines", [m["machine_ids"] for m in body["members"] if m["member_id"] == member_id] == [[]], status)
+
+    # Only machines without crew and without a level, so real data stays as it is
+    used = {i for m in body["members"] for i in m["machine_ids"]} | {r["machine_id"] for r in body["requirements"]}
+    free = sorted(set(all_machine_ids()) - used)
+    if len(free) < 2:
+        check("two unused machines for the assignment test", False, free)
+    else:
+        first, second = free[:2]
+        status, body = post({**member, "name": second_name, "role_id": 101})
+        second_id = body["member"]["member_id"]
+
+        def path(member, machine):
+            return f"/{member}/machines/{urllib.parse.quote(machine, safe='')}"
+
+        def machines_of(member):
+            return next((m["machine_ids"] for m in get_list(TENANT)[1]["members"] if m["member_id"] == member), None)
+
+        status, _, headers = send("OPTIONS", path(member_id, first))
+        check("browsers may assign (CORS allows PUT)", "PUT" in headers.get("Access-Control-Allow-Methods", ""), status)
+
+        results = [send("PUT", path(m, i), {"tenant_id": TENANT})[0]
+                   for m, i in ((member_id, first), (member_id, second), (second_id, first))]
+        check("assignments return 200", results == [200, 200, 200], results)
+        check("one member is listed with two machines", machines_of(member_id) == [first, second], machines_of(member_id))
+        check("a second role is listed on the same machine", machines_of(second_id) == [first], machines_of(second_id))
+
+        status, body = patch(second_id, {"role_id": 102})
+        check("same role twice on a machine returns 409", status == 409 and body.get("error_code") == "role_taken", f"{status} {body.get('error_code')}")
+
+        test_requirement = second
+        status, _, _ = send("PUT", f"/machines/{urllib.parse.quote(second, safe='')}/requirement",
+                            {"tenant_id": TENANT, "min_clearance_level": 3})
+        level = [r["min_clearance_level"] for r in get_list(TENANT)[1]["requirements"] if r["machine_id"] == second]
+        check("required level is listed", status == 200 and level == [3], f"{status} {level}")
+
+        status, body, _ = send("PUT", path(second_id, second), {"tenant_id": TENANT})
+        check("too low clearance returns 409", status == 409 and body.get("error_code") == "clearance_too_low", f"{status} {body.get('error_code')}")
+
+        status, _, _ = send("DELETE", f"{path(member_id, first)}?tenant_id={TENANT}")
+        check("unassign removes only this machine", status == 204 and machines_of(member_id) == [second], f"{status} {machines_of(member_id)}")
+
     status, body = delete(member_id)
     check("DELETE returns 204", status == 204, status)
 
@@ -155,5 +220,8 @@ finally:
     db("delete", valid_name)  # leave no test data behind
     db("delete", invalid_name)
     db("delete", unknown_name)
+    db("delete", second_name)
+    if test_requirement:
+        db("delete_requirement", test_requirement)
 
 sys.exit(1 if failed else 0)

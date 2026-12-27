@@ -1,8 +1,8 @@
 """
 Database access for crew-query-service (READ ONLY).
 
-system-postgres resolves tenant_id -> connection info; `crew_members` lives in the tenant DB
-and is created by crew-command-service. A stale cached engine is rebuilt once.
+system-postgres resolves tenant_id -> connection info; the crew tables live in the tenant DB
+and are created by crew-command-service. A stale cached engine is rebuilt once.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from models import CrewMemberModel
+from models import CrewAssignmentModel, CrewMemberModel, MachineRequirementModel
 
 log = logging.getLogger("crew-query-service.db")
 
@@ -62,25 +62,44 @@ def _get_tenant_engine(tenant_id: str) -> Engine:
     return engine
 
 
-def _read_members(engine: Engine) -> list[dict]:
-    if not inspect(engine).has_table(CrewMemberModel.__tablename__):
-        return []  # nobody has been created for this tenant yet
+def _read_crew(engine: Engine) -> dict:
+    # Tables that do not exist yet: nothing has been stored for this tenant.
+    tables = set(inspect(engine).get_table_names())
+    if CrewMemberModel.__tablename__ not in tables:
+        return {"members": [], "requirements": []}
     statement = (
         select(CrewMemberModel)
         .where(CrewMemberModel.archived_at.is_(None))
         .order_by(CrewMemberModel.name, CrewMemberModel.member_id)
     )
     with Session(engine) as db:
-        return [{field: getattr(m, field) for field in _FIELDS} for m in db.scalars(statement)]
+        members = [
+            {**{field: getattr(m, field) for field in _FIELDS}, "machine_ids": []} for m in db.scalars(statement)
+        ]
+
+        if CrewAssignmentModel.__tablename__ in tables:
+            machine_ids = {m["member_id"]: m["machine_ids"] for m in members}
+            for assignment in db.scalars(select(CrewAssignmentModel).order_by(CrewAssignmentModel.machine_id)):
+                if assignment.member_id in machine_ids:
+                    machine_ids[assignment.member_id].append(assignment.machine_id)
+
+        requirements = []
+        if MachineRequirementModel.__tablename__ in tables:
+            requirements = [
+                {"machine_id": r.machine_id, "min_clearance_level": r.min_clearance_level}
+                for r in db.scalars(select(MachineRequirementModel).order_by(MachineRequirementModel.machine_id))
+            ]
+        return {"members": members, "requirements": requirements}
 
 
-def list_members(tenant_id: str) -> list[dict]:
-    """All members of a tenant that are not archived, sorted by name."""
+def read_crew(tenant_id: str) -> dict:
+    """-> members: everyone not archived, sorted by name, each with `machine_ids`;
+    requirements: the machines with a required clearance level (all others: level 1)."""
     try:
-        return _read_members(_get_tenant_engine(tenant_id))
+        return _read_crew(_get_tenant_engine(tenant_id))
     except OperationalError:
         log.warning("Tenant DB access failed for '%s' - dropping cached engine and retrying once", tenant_id)
         engine = _tenant_engines.pop(tenant_id, None)
         if engine is not None:
             engine.dispose()
-        return _read_members(_get_tenant_engine(tenant_id))
+        return _read_crew(_get_tenant_engine(tenant_id))

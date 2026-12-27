@@ -1,7 +1,8 @@
 """
 crew-query-service
 
-Answers uretos.crew.query.list with the crew members of one tenant.
+Answers uretos.crew.query.list with the crew members of one tenant, their machines
+and the clearance levels the machines require.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import os
 import pika
 
 from cloudevents import build_envelope
-from db import TenantNotFound, list_members
+from db import TenantNotFound, read_crew
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("crew-query-service")
@@ -30,13 +31,13 @@ LIST_FAILED_REPLY = "uretos.crew.query.list_failed"
 def answer(tenant_id: str) -> tuple[str, dict]:
     """-> (reply type, reply data) for one list query."""
     try:
-        members = list_members(tenant_id)
+        crew = read_crew(tenant_id)
     except TenantNotFound as e:
         return LIST_FAILED_REPLY, {"tenant_id": tenant_id, "reason": str(e), "error_code": "tenant_not_found"}
     except Exception:
         log.exception("Reading the crew of tenant '%s' failed", tenant_id)
         return LIST_FAILED_REPLY, {"tenant_id": tenant_id, "reason": "Internal error.", "error_code": "internal_error"}
-    return LISTED_REPLY, {"tenant_id": tenant_id, "members": members}
+    return LISTED_REPLY, {"tenant_id": tenant_id, **crew}
 
 
 def callback(ch, method, properties, body):
