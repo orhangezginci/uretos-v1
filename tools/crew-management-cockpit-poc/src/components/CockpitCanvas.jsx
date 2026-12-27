@@ -473,13 +473,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         const isFilteredOut = !filterMatch && !highlight && m.member_id !== draggingIdRef.current
         const isLucid = (isHovering && !highlight && m.member_id !== draggingIdRef.current) || isDraftStage
 
-        // Wobble only the statue whose HUD is open
-        const isWobbling = m.member_id === focusedIdRef.current && focusedIdRef.current !== null
-        if (isWobbling) {
-          startWobble(m.member_id, obj.root)
-        } else {
-          stopWobble(m.member_id)
-        }
+        // No statue wobble while HUD is open; HUD wobbles briefly via CSS instead
+        stopWobble(m.member_id)
 
         obj.root.getChildMeshes().forEach((child) => {
           if (child.name.startsWith("sm_")) {

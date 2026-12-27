@@ -26,15 +26,23 @@ export default function App() {
   const [roleIdByName, setRoleIdByName] = useState({})
   const [hudPos, setHudPos] = useState({ x: 0, y: 0, visible: false })
   const [hudVisible, setHudVisible] = useState(false)
+  const [hudWobble, setHudWobble] = useState(false)
 
-  // Smooth HUD entrance: hide one frame, then fade/slide in
+  // Smooth HUD entrance: hide one frame, then fade/slide in + brief wobble
   useEffect(() => {
     if (focusedId) {
       setHudVisible(false)
-      const raf = requestAnimationFrame(() => setHudVisible(true))
-      return () => cancelAnimationFrame(raf)
+      setHudWobble(false)
+      const raf1 = requestAnimationFrame(() => {
+        setHudVisible(true)
+        setHudWobble(true)
+        const raf2 = requestAnimationFrame(() => setTimeout(() => setHudWobble(false), 600))
+        return () => cancelAnimationFrame(raf2)
+      })
+      return () => cancelAnimationFrame(raf1)
     } else {
       setHudVisible(false)
+      setHudWobble(false)
     }
   }, [focusedId])
 
@@ -287,7 +295,7 @@ export default function App() {
       {m && focusedId && (
         <aside
           id="focused-card"
-          className="focused-card flex"
+          className={`focused-card flex ${hudWobble ? "hud-wobble" : ""}`}
           style={{
             left: Math.min(window.innerWidth - 340, Math.max(0, hudPos.x + 20)),
             top: Math.max(0, hudPos.y - 160),
