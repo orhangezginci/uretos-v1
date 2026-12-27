@@ -32,6 +32,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   const carouselAngleRef = useRef(0)
   const targetCarouselAngleRef = useRef(0)
   const zonePlatesRef = useRef(new Map())
+  const wobblingIdRef = useRef(null)
+  const wobbleRefs = new Map()
 
   // Refs for values that change during interaction, so the effect does not rebuild
   const crewRef = useRef(crew)
@@ -338,8 +340,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     }
 
     // Wobble animation for a focused statue
-    const wobblingIdRef = useRef(null)
-  const wobbleRefs = new Map()
     const startWobble = (memberId, root) => {
       if (wobbleRefs.has(memberId)) return
       const startY = root.position.y
