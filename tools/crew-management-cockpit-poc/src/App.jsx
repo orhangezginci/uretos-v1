@@ -25,6 +25,18 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [roleIdByName, setRoleIdByName] = useState({})
   const [hudPos, setHudPos] = useState({ x: 0, y: 0, visible: false })
+  const [hudVisible, setHudVisible] = useState(false)
+
+  // Smooth HUD entrance: hide one frame, then fade/slide in
+  useEffect(() => {
+    if (focusedId) {
+      setHudVisible(false)
+      const raf = requestAnimationFrame(() => setHudVisible(true))
+      return () => cancelAnimationFrame(raf)
+    } else {
+      setHudVisible(false)
+    }
+  }, [focusedId])
 
   useEffect(() => {
     let cancelled = false
@@ -272,13 +284,16 @@ export default function App() {
       </div>
 
       {/* FOCUSED IN-PLACE INSPECTOR CARD */}
-      {m && hudPos.visible && (
+      {m && focusedId && (
         <aside
           id="focused-card"
           className="focused-card flex"
           style={{
             left: Math.min(window.innerWidth - 340, Math.max(0, hudPos.x + 20)),
             top: Math.max(0, hudPos.y - 160),
+            opacity: hudVisible ? 1 : 0,
+            transform: hudVisible ? "translateY(0)" : "translateY(10px)",
+            transition: "opacity 0.25s ease, transform 0.25s ease",
           }}
         >
           <div className="fc-head">

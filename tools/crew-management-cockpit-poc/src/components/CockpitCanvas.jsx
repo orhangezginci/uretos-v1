@@ -472,10 +472,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         const isFilteredOut = !filterMatch && !highlight && m.member_id !== draggingIdRef.current
         const isLucid = (isHovering && !highlight && m.member_id !== draggingIdRef.current) || isDraftStage
 
-        // Wobble only the clicked statue, stop once HUD is open
-        const isWobbling = m.member_id === wobblingIdRef.current
-        const isHudOpen = focusedIdRef.current === wobblingIdRef.current && focusedIdRef.current !== null
-        if (isWobbling && !isHudOpen) {
+        // Wobble only the clicked statue while it is focused (HUD open)
+        if (m.member_id === wobblingIdRef.current) {
           startWobble(m.member_id, obj.root)
         } else {
           stopWobble(m.member_id)
