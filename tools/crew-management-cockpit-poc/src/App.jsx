@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import {
   fetchCrewMembers,
@@ -195,6 +195,16 @@ export default function App() {
     return [m.name, roleNameById[m.role_id], ...(m.skills || [])].join("\n").toLowerCase().includes(query)
   }).map((m) => m.member_id))
 
+  // Carousel: step through the matching members only
+  const carouselMembers = members.filter((x) => matchingIds.has(x.member_id))
+  const carouselIndex = carouselMembers.findIndex((x) => x.member_id === focusedId)
+  function stepCarousel(direction) {
+    const count = carouselMembers.length
+    if (!count) return
+    const start = carouselIndex < 0 && direction < 0 ? 0 : carouselIndex // nobody open: first or last
+    setFocusedId(carouselMembers[(start + direction + count) % count].member_id)
+  }
+
   async function handleCreate() {
     try {
       const member = await createCrewMember({
@@ -268,6 +278,15 @@ export default function App() {
   }
 
   const m = members.find((x) => x.member_id === focusedId)
+
+  // Keep the whole card inside the window; its height changes with skills and messages
+  const cardRef = useRef(null)
+  useLayoutEffect(() => {
+    const card = cardRef.current
+    if (!card) return
+    const lowest = window.innerHeight - card.offsetHeight - 12
+    card.style.top = `${Math.max(0, Math.min((hudPos.y || 0) - 160, lowest))}px`
+  })
 
   return (
     <div className="app-container">
@@ -384,10 +403,12 @@ export default function App() {
           <button className="zoom-btn" title="Zoom in" onClick={() => cameraControlsRef.current?.zoomIn()}>+</button>
         </div>
         <button className="reset-btn" title="Reset Camera" onClick={() => cameraControlsRef.current?.reset()}>Reset</button>
-        <div className="carousel-nav hidden">
-          <button className="car-btn">◀</button>
-          <span className="car-counter" id="car-counter">1 / 24</span>
-          <button className="car-btn">▶</button>
+        <div className="carousel-nav" style={{ display: layoutMode === "carousel" ? "flex" : "none" }}>
+          <button className="car-btn" title="Previous person" onClick={() => stepCarousel(-1)}>◀</button>
+          <span className="car-counter" id="car-counter" style={{ whiteSpace: "nowrap" }}>
+            {carouselIndex < 0 ? "–" : carouselIndex + 1} / {carouselMembers.length}
+          </span>
+          <button className="car-btn" title="Next person" onClick={() => stepCarousel(1)}>▶</button>
         </div>
       </div>
 
@@ -437,10 +458,12 @@ export default function App() {
       {m && focusedId && (
         <aside
           id="focused-card"
+          ref={cardRef}
           className="focused-card flex"
           style={{
             left: Math.min(window.innerWidth - 340, Math.max(0, hudPos.x + 20)),
-            top: Math.max(0, hudPos.y - 160),
+            maxHeight: "100vh",
+            overflowY: "auto",
             opacity: hudVisible ? 1 : 0,
             transform: hudVisible ? "translateY(0)" : "translateY(10px)",
             transition: "opacity 0.25s ease, transform 0.25s ease",

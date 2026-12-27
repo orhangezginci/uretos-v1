@@ -26,6 +26,8 @@ const ZONES = {
 // Default camera for all views; its distance counts as 100% zoom
 const CAMERA = { alpha: Math.PI / 2, beta: Math.PI / 3.1, radius: 26, target: [0, 0.8, 0] }
 const ZOOM_STEP = 3.5
+const HOVER_HEIGHT = 3.9 // overlay and carousel
+const carouselRadiusFor = (count) => Math.max(9.8, count * 0.48)
 
 // Draws the member's name onto the label texture, shrinking long names to fit.
 function drawName(texture, name) {
@@ -401,10 +403,10 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       const rowsUnified = Math.ceil(crewRef.current.length / colsUnified)
       const ringMembers = crewRef.current.filter((c) => c.member_id !== draggingIdRef.current)
       const crowdRadius = Math.max(9.8, ringMembers.length * 0.46)
-      const carouselRadius = Math.max(9.8, crewRef.current.length * 0.48)
+      const carouselRadius = carouselRadiusFor(crewRef.current.length)
 
       const lucidHoverMode = layoutModeRef.current === "overlay" || layoutModeRef.current === "carousel"
-      const hoverHeight = 3.9
+      const hoverHeight = HOVER_HEIGHT
       const timeSec = performance.now() * 0.0014
       const breath = Math.sin(timeSec * 0.9) * 0.08
 
@@ -542,13 +544,23 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       }
     }
 
-    // Wheel -> spin carousel
+    // Wheel -> spin carousel; capture + stop keep the camera from zooming as well
     const onWheel = (e) => {
       if (layoutModeRef.current !== "carousel") return
       e.preventDefault()
+      e.stopImmediatePropagation()
       targetCarouselAngleRef.current += e.deltaY * 0.0018
     }
-    canvas.addEventListener("wheel", onWheel, { passive: false })
+    canvas.addEventListener("wheel", onWheel, { passive: false, capture: true })
+
+    // Turns the carousel the short way until this member faces the camera
+    const rotateCarouselTo = (index) => {
+      const turn = Math.PI * 2
+      const angle = camera.alpha - Math.PI / 2 - (index / crewRef.current.length) * turn
+      const current = targetCarouselAngleRef.current
+      targetCarouselAngleRef.current = angle + Math.round((current - angle) / turn) * turn
+    }
+    let previousMode = layoutModeRef.current
 
     // A click on a statue focuses it. There is no drag & drop in this cockpit.
     scene.onPointerObservable.add((pi) => {
@@ -569,13 +581,18 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       }
       if (layoutModeRef.current === "carousel") {
         if (Math.abs(targetCarouselAngleRef.current - carouselAngleRef.current) > 0.0005) {
-          carouselAngleRef.current += (targetCarouselAngleRef.current - carouselAngleRef.current) * 0.1
+          const progress = 1 - Math.exp(-engine.getDeltaTime() * 0.0063) // same speed at any frame rate
+          carouselAngleRef.current += (targetCarouselAngleRef.current - carouselAngleRef.current) * progress
         }
       }
       layoutCrew()
       // Project focused statue to screen coords for HUD placement — only when focusedId changes
       // so the HUD stays fixed while the statue wobbles behind it
       const focusedIdNow = focusedIdRef.current
+      if (layoutModeRef.current !== previousMode) {
+        previousMode = layoutModeRef.current
+        if (previousMode === "carousel") lastFocusedIdRef.current = null // bring the open card's statue to the front
+      }
       if (focusedIdNow !== lastFocusedIdRef.current) {
         lastFocusedIdRef.current = focusedIdNow
         if (focusedIdNow && onFocusedScreenPosRef.current) {
@@ -584,6 +601,12 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
             const obj = statuesRef.current.get(focused.member_id)
             if (obj) {
               const worldPos = obj.root.position.clone()
+              if (layoutModeRef.current === "carousel") {
+                // The statue is about to turn to the front: place the card there
+                rotateCarouselTo(crewRef.current.indexOf(focused))
+                const radius = carouselRadiusFor(crewRef.current.length)
+                worldPos.set(Math.cos(camera.alpha) * radius, HOVER_HEIGHT, Math.sin(camera.alpha) * radius)
+              }
               worldPos.y += 2.6
               const rw = engine.getRenderWidth()
               const rh = engine.getRenderHeight()
@@ -615,7 +638,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     window.addEventListener("resize", handleResize)
 
     return () => {
-      canvas.removeEventListener("wheel", onWheel)
+      canvas.removeEventListener("wheel", onWheel, { capture: true })
       window.removeEventListener("resize", handleResize)
       engine.dispose()
     }
