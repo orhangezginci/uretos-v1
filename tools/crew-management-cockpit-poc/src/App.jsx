@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { flushSync } from "react-dom"
 import {
   fetchCrewMembers,
   createCrewMember,
@@ -14,8 +15,8 @@ const TENANT_ID = "schwarzwald-metallwaren"
 
 // Text field that saves on blur or Enter; Escape discards the edit.
 // onSave returns a promise. Afterwards the field shows the stored value again,
-// which is the old one if saving failed.
-function SavedInput({ value, onSave, ...props }) {
+// which is the old one if saving failed. keepFocus: stay in the field after Enter.
+function SavedInput({ value, onSave, keepFocus = false, ...props }) {
   const [draft, setDraft] = useState(null) // null = not being edited
   const draftRef = useRef(null)
   const savingRef = useRef(null)
@@ -30,6 +31,7 @@ function SavedInput({ value, onSave, ...props }) {
     if (text === null || text === savingRef.current) return
     if (text !== String(value)) {
       savingRef.current = text
+      if (keepFocus) change(null) // empty the field at once for the next entry
       await onSave(text)
       savingRef.current = null
     }
@@ -50,7 +52,8 @@ function SavedInput({ value, onSave, ...props }) {
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return
         if (e.key === "Escape") change(null)
-        if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur()
+        if (e.key === "Enter" && keepFocus) commit()
+        else if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur()
       }}
     />
   )
@@ -58,6 +61,9 @@ function SavedInput({ value, onSave, ...props }) {
 
 export default function App() {
   const [members, setMembers] = useState([])
+  const membersRef = useRef(members)
+  membersRef.current = members
+  const skillQueueRef = useRef(Promise.resolve())
   const [status, setStatus] = useState("Lädt…")
   const [error, setError] = useState(null)
   const [searchQuery, setSearchQuery] = useState("")
@@ -187,10 +193,37 @@ export default function App() {
     try {
       const saved = await updateCrewMember(member.member_id, changes)
       const stored = Object.fromEntries(Object.keys(changes).map((field) => [field, saved[field]]))
-      setMembers((prev) => prev.map((x) => x.member_id === member.member_id ? { ...x, ...stored } : x))
+      // flushSync: queued skill changes must see this result
+      flushSync(() => {
+        setMembers((prev) => prev.map((x) => x.member_id === member.member_id ? { ...x, ...stored } : x))
+      })
     } catch (err) {
       setSaveError(`${member.name} not saved: ${err.message}`)
     }
+  }
+
+  // Skills are stored as one list, so changes run one after another, each on the latest list
+  function changeSkills(memberId, change) {
+    skillQueueRef.current = skillQueueRef.current.then(async () => {
+      const member = membersRef.current.find((x) => x.member_id === memberId)
+      if (!member) return
+      const skills = member.skills || []
+      const next = change(skills)
+      if (next !== skills) await saveMember(member, { skills: next })
+    })
+    return skillQueueRef.current
+  }
+
+  function addSkill(memberId, text) {
+    const skill = text.trim()
+    return changeSkills(memberId, (skills) => {
+      const known = skills.some((s) => s.toLowerCase() === skill.toLowerCase())
+      return !skill || known ? skills : [...skills, skill]
+    })
+  }
+
+  function removeSkill(memberId, skill) {
+    return changeSkills(memberId, (skills) => skills.includes(skill) ? skills.filter((s) => s !== skill) : skills)
   }
 
   async function handleDelete(member) {
@@ -455,9 +488,34 @@ export default function App() {
             <span className="fc-label">Expertise</span>
             <div className="fc-skills">
               {(m.skills || []).map((s) => (
-                <span key={s} className="fc-skill">{s}</span>
+                <span key={s} className="fc-skill" style={{ overflowWrap: "anywhere" }}>
+                  {s}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${s}`}
+                    title={`Remove ${s}`}
+                    style={{ marginLeft: 4, padding: "0 3px", border: 0, background: "none", color: "inherit", font: "inherit", cursor: "pointer" }}
+                    onClick={() => removeSkill(m.member_id, s)}
+                  >
+                    ✕
+                  </button>
+                </span>
               ))}
             </div>
+            <SavedInput
+              key={`skill-${m.member_id}`}
+              id="fc-skill-add"
+              type="text"
+              aria-label="Add skill"
+              placeholder="Add skill, press Enter"
+              keepFocus
+              value=""
+              onSave={(text) => addSkill(m.member_id, text)}
+              style={{
+                width: "100%", boxSizing: "border-box", padding: "4px 8px", borderRadius: 6, fontSize: 11,
+                background: "rgba(8, 13, 17, 0.8)", border: "1px solid rgba(32, 50, 62, 0.6)", color: "#E6EFF4",
+              }}
+            />
           </div>
 
           {/* Current Focus */}
