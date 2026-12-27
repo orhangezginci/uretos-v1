@@ -156,7 +156,7 @@ export default function App() {
               <span className="brand-crew">CREW FORMATION</span>
             </div>
             <span className="brand-sub" id="hdr-sub">
-              {members.length} Shopfloor Personas • 3D Drag & Drop
+              {members.length} Shopfloor Personas
             </span>
           </div>
         </div>
@@ -222,11 +222,6 @@ export default function App() {
             </button>
           )
         })}
-      </div>
-
-      {/* DRAG HINT BANNER */}
-      <div id="drag-hint" className="drag-hint hidden">
-        Drop onto a glowing Machine Bay (green = eligible, amber = restricted)
       </div>
 
       {/* BOTTOM-LEFT ZOOM & CAMERA CONTROLS */}

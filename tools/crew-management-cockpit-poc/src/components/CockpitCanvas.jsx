@@ -16,7 +16,6 @@ import {
   Plane,
   Matrix,
 } from "@babylonjs/core"
-import { updateCrewMember } from "../services/crewApi"
 
 const ZONES = {
   available: { key: "available", label: "Available", color: "#2F80ED", cx: -8.2, cz: 2.2, w: 9.2, d: 9.2 },
@@ -33,9 +32,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   const targetCarouselAngleRef = useRef(0)
   const zonePlatesRef = useRef(new Map())
   const wobbleRefs = new Map()
-  const pointerDownRef = useRef({ cid: null, x: 0, y: 0, t: 0 })
   const lastFocusedIdRef = useRef(null)
-  const DRAG_THRESHOLD_PX = 8
 
   // Refs for values that change during interaction, so the effect does not rebuild
   const crewRef = useRef(crew)
@@ -323,24 +320,6 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     // Ground plane for raycasting
     const groundPlane = Plane.FromPositionAndNormal(Vector3.Zero(), Vector3.Up())
-    const getGroundPoint = () => {
-      const ray = scene.createPickingRay(scene.pointerX, scene.pointerY, Matrix.Identity(), camera)
-      const dist = ray.intersectsPlane(groundPlane)
-      return dist == null ? null : ray.origin.add(ray.direction.scale(dist))
-    }
-
-    // Handle zone change via API
-    const handleZoneChange = async (memberId, newZone) => {
-      const m = crewRef.current.find((x) => x.member_id === memberId)
-      if (!m || m.zone === newZone) return
-      try {
-        await updateCrewMember(memberId, { zone: newZone })
-        hoverZoneKeyRef.current = null
-      } catch (err) {
-        console.error("Zone change failed:", err)
-      }
-    }
-
     // Wobble animation for a focused statue
     const startWobble = (memberId, root) => {
       if (wobbleRefs.has(memberId)) return
@@ -529,63 +508,15 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     }
     canvas.addEventListener("wheel", onWheel, { passive: false })
 
-    // Pointer events for drag & drop between zones + click to focus
+    // A click on a statue focuses it. There is no drag & drop in this cockpit.
     scene.onPointerObservable.add((pi) => {
-      if (pi.type === PointerEventTypes.POINTERDOWN) {
-        const pick = pi.pickInfo
-        if (pick && pick.hit && pick.pickedMesh && pick.pickedMesh.metadata && pick.pickedMesh.metadata.crewId) {
-          const cid = pick.pickedMesh.metadata.crewId
-          if (onStatueClickRef.current) onStatueClickRef.current(cid)
-          const obj = statuesRef.current.get(cid)
-          if (obj) startWobble(cid, obj.root)
-          pointerDownRef.current = { cid, x: pi.event.clientX, y: pi.event.clientY, t: performance.now() }
-          camera.detachControl(canvas)
-          pi.skipOnPointerObservable = true
-        }
-      } else if (pi.type === PointerEventTypes.POINTERMOVE) {
-        const pd = pointerDownRef.current
-        if (!pd.cid) return
-        const dx = Math.abs(pi.event.clientX - pd.x)
-        const dy = Math.abs(pi.event.clientY - pd.y)
-        const dt = performance.now() - pd.t
-        // Only start dragging after moving past the threshold (so a pure click stays a focus click)
-        if (!draggingIdRef.current && (dx > DRAG_THRESHOLD_PX || dy > DRAG_THRESHOLD_PX) && dt > 80) {
-          draggingIdRef.current = pd.cid
-          const obj = statuesRef.current.get(pd.cid)
-          if (obj) obj.root.position.y = 0.85
-          hoverZoneKeyRef.current = null
-        }
-        if (draggingIdRef.current) {
-          const pt = getGroundPoint()
-          if (pt) {
-            const obj = statuesRef.current.get(draggingIdRef.current)
-            if (obj) obj.root.position.set(pt.x, 0.85, pt.z)
-            const zone = detectZoneAt(pt)
-            hoverZoneKeyRef.current = zone
-          }
-        }
-      } else if (pi.type === PointerEventTypes.POINTERUP) {
-        if (draggingIdRef.current) {
-          const m = crewRef.current.find((x) => x.member_id === draggingIdRef.current)
-          if (m && hoverZoneKeyRef.current && hoverZoneKeyRef.current !== m.zone) {
-            handleZoneChange(draggingIdRef.current, hoverZoneKeyRef.current)
-          }
-          draggingIdRef.current = null
-          hoverZoneKeyRef.current = null
-          camera.attachControl(canvas, true)
-        }
-        pointerDownRef.current = { cid: null, x: 0, y: 0, t: 0 }
-      }
+      if (pi.type !== PointerEventTypes.POINTERDOWN) return
+      const cid = pi.pickInfo?.pickedMesh?.metadata?.crewId
+      if (!cid) return
+      if (onStatueClickRef.current) onStatueClickRef.current(cid)
+      const obj = statuesRef.current.get(cid)
+      if (obj) startWobble(cid, obj.root)
     })
-
-    const detectZoneAt = (pt) => {
-      for (const z of Object.values(ZONES)) {
-        if (Math.abs(pt.x - z.cx) <= z.w / 2 && Math.abs(pt.z - z.cz) <= z.d / 2) {
-          return z.key
-        }
-      }
-      return null
-    }
 
     // Render loop
     engine.runRenderLoop(() => {
