@@ -35,6 +35,7 @@ RABBITMQ_URL = os.environ.get("RABBITMQ_URL", "amqp://uretos:uretos_dev_pass@rab
 EXCHANGE = "uretos.events"
 STATUS_EVENT = "uretos.machine.event.status_changed"
 TELEMETRY_EVENT = "uretos.machine.event.telemetry"
+CREW_EVENT_PREFIX = "uretos.crew.event."
 TELEMETRY_QUERY = "uretos.timescale.query.telemetry"
 STATUS_QUERY = "uretos.timescale.query.history"
 
@@ -152,10 +153,14 @@ def handle_telemetry_event(envelope: dict) -> None:
         )
 
 
-def handle_crew_event(envelope: dict) -> None:
+def handle_crew_event(envelope: dict, routing_key: str) -> None:
+    """Leitet Crew-Änderungen weiter; `event` nennt die Änderung, z. B. created, updated oder deleted."""
+    event = routing_key.removeprefix(CREW_EVENT_PREFIX)
+    if event.endswith("_failed"):
+        return  # nichts geändert, der Aufrufer bekommt den Fehler von der crew-api
     data = envelope.get("data") or {}
     tenant_id = envelope.get("tenantid") or data.get("tenant_id")
-    broadcast_event("crew_event", {**data, "tenant_id": tenant_id})
+    broadcast_event("crew_event", {**data, "tenant_id": tenant_id, "event": event})
 
 
 def _consume_events(stop: threading.Event) -> None:
@@ -183,8 +188,8 @@ def _consume_events(stop: threading.Event) -> None:
                         handle_status_event(envelope)
                     elif routing_key == TELEMETRY_EVENT or "telemetry" in routing_key:
                         handle_telemetry_event(envelope)
-                    elif routing_key.startswith("uretos.crew.event."):
-                        handle_crew_event(envelope)
+                    elif routing_key.startswith(CREW_EVENT_PREFIX):
+                        handle_crew_event(envelope, routing_key)
                 except Exception:
                     log.exception("Fehler beim Verarbeiten des Events in der BFF")
             connection.close()
