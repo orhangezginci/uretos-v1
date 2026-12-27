@@ -539,15 +539,19 @@ async def shopfloor_machine_status(machine_id: str, tenant_id: str, limit: int =
 
 
 def query_lov_rpc(lov_type: str, language_code: str, timeout: float = 10) -> dict | None:
-    """Fragt eine Werteliste beim lov-query-service ab. Liefert das Antwort-Event oder None (Timeout)."""
+    """Fragt eine Werteliste vom lov-query-service via Direct-Reply-To RPC ab. None = Timeout."""
     correlation_id = str(uuid.uuid4())
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
     try:
         channel = connection.channel()
         channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
-        reply_queue = channel.queue_declare(queue="", exclusive=True).method.queue
-        channel.queue_bind(queue=reply_queue, exchange=EXCHANGE, routing_key="uretos.lov.event.*")
+        replies = []
 
+        def on_response(_ch, _method, properties, body):
+            if properties.correlation_id == correlation_id:
+                replies.append(json.loads(body))
+
+        channel.basic_consume(queue="amq.rabbitmq.reply-to", on_message_callback=on_response, auto_ack=True)
         envelope = build_envelope(
             event_type="uretos.lov.query.list",
             source="uretos/services/shopfloor-bff-api",
@@ -556,18 +560,21 @@ def query_lov_rpc(lov_type: str, language_code: str, timeout: float = 10) -> dic
             messagetype="query",
             correlation_id=correlation_id,
         )
-        channel.basic_publish(exchange=EXCHANGE, routing_key=envelope["type"], body=json.dumps(envelope).encode("utf-8"))
+        channel.basic_publish(
+            exchange=EXCHANGE,
+            routing_key=envelope["type"],
+            properties=pika.BasicProperties(
+                reply_to="amq.rabbitmq.reply-to",
+                correlation_id=correlation_id,
+                content_type="application/json",
+            ),
+            body=json.dumps(envelope).encode("utf-8"),
+        )
 
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            _, _, body = channel.basic_get(queue=reply_queue, auto_ack=True)
-            if body is None:
-                time.sleep(0.05)
-                continue
-            reply = json.loads(body)
-            if reply.get("correlationid") == correlation_id:
-                return reply
-        return None
+        while not replies and (remaining := deadline - time.monotonic()) > 0:
+            connection.process_data_events(time_limit=remaining)
+        return replies[0] if replies else None
     finally:
         connection.close()
 
@@ -583,9 +590,9 @@ async def shopfloor_lov(lov_type: str, lang: str = "en"):
     if reply is None:
         raise HTTPException(status_code=504, detail="Keine Antwort vom lov-query-service")
     data = reply["data"]
-    if reply["type"] == "uretos.lov.event.list_failed":
-        status = 400 if data.get("error_code") == "invalid_query" else 500
-        raise HTTPException(status_code=status, detail=data.get("reason"))
+    if data.get("error_code"):
+        status = 400 if data["error_code"] == "invalid_query" else 500
+        raise HTTPException(status_code=status, detail=data.get("error"))
     return data
 
 

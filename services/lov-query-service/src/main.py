@@ -1,7 +1,13 @@
 """
 lov-query-service
 
-Answers uretos.lov.query.list with the values of one list in one language.
+Answers list queries via Direct-Reply-To, like machine-query-service:
+
+  uretos.lov.query.list   data: {"lov_type": ..., "language_code": ...}
+
+The single '<query_type>.result' reply holds the values of one list in one language.
+Errors are reported inside that reply ("error_code" + "error"), so that the BFF does not
+run into its RPC timeout.
 """
 from __future__ import annotations
 
@@ -22,42 +28,48 @@ EXCHANGE = "uretos.events"
 QUEUE_NAME = "lov_query_queue"
 SOURCE = "uretos/services/lov-query-service"
 
-LIST_QUERY = "uretos.lov.query.list"
-LISTED_EVENT = "uretos.lov.event.listed"
-LIST_FAILED_EVENT = "uretos.lov.event.list_failed"
+QUERY_LIST = "uretos.lov.query.list"
 
 
-def answer(data: dict) -> tuple[str, dict]:
-    """-> (event type, event data) for one list query."""
+def run_query(event_type: str, data: dict) -> dict:
+    """-> {"lov_type", "language_code", "items"}, on failure no items but "error_code" and "error"."""
+    if event_type != QUERY_LIST:
+        return {"items": [], "error_code": "unsupported_query", "error": f"Unsupported query '{event_type}'"}
+
     lov_type, language_code = data.get("lov_type"), data.get("language_code")
     if not all(isinstance(v, str) and v for v in (lov_type, language_code)):
-        return LIST_FAILED_EVENT, {"reason": "'lov_type' and 'language_code' are required.", "error_code": "invalid_query"}
+        return {"items": [], "error_code": "invalid_query", "error": "'lov_type' and 'language_code' are required."}
+
     try:
-        items = list_values(lov_type, language_code)
+        return {"lov_type": lov_type, "language_code": language_code, "items": list_values(lov_type, language_code)}
     except Exception:
         log.exception("Reading list '%s' failed", lov_type)
-        return LIST_FAILED_EVENT, {"reason": "Internal error.", "error_code": "internal_error"}
-    return LISTED_EVENT, {"lov_type": lov_type, "language_code": language_code, "items": items}
+        return {"items": [], "error_code": "internal_error", "error": "Internal error."}
 
 
 def callback(ch, method, properties, body):
     try:
-        envelope = json.loads(body)
-        correlation_id = envelope.get("correlationid")
-        event_type, data = answer(envelope.get("data", {}))
+        if not properties.reply_to:
+            log.error("Query received without AMQP reply_to - cannot answer, dropping")
+            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            return
 
-        event = build_envelope(
-            event_type=event_type,
+        envelope = json.loads(body)
+        event_type = envelope.get("type")
+        correlation_id = envelope.get("correlationid")
+
+        reply = build_envelope(
+            event_type=f"{event_type}.result",
             source=SOURCE,
-            data=data,
+            data=run_query(event_type, envelope.get("data", {})),
             tenant_id=envelope.get("tenantid", "system"),
-            messagetype="event",
+            messagetype="query",
             correlation_id=correlation_id,
         )
         ch.basic_publish(
-            exchange=EXCHANGE,
-            routing_key=event_type,
-            body=json.dumps(event).encode("utf-8"),
+            exchange="",
+            routing_key=properties.reply_to,
+            body=json.dumps(reply).encode("utf-8"),
             properties=pika.BasicProperties(content_type="application/json", correlation_id=correlation_id),
         )
         ch.basic_ack(delivery_tag=method.delivery_tag)
@@ -74,7 +86,7 @@ def main():
 
     channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
     channel.queue_declare(queue=QUEUE_NAME, durable=True)
-    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=LIST_QUERY)
+    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=QUERY_LIST)
 
     channel.basic_qos(prefetch_count=1)
     channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback)
