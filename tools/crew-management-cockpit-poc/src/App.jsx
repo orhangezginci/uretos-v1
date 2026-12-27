@@ -84,6 +84,8 @@ export default function App() {
   const [eventLog, setEventLog] = useState([])
   const [eventCount, setEventCount] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [zoom, setZoom] = useState(100)
+  const cameraControlsRef = useRef(null) // set by the canvas: zoomIn, zoomOut, reset
   const [roleIdByName, setRoleIdByName] = useState({})
   const [hudPos, setHudPos] = useState({ x: 0, y: 0, visible: false })
   const [hudVisible, setHudVisible] = useState(false)
@@ -277,6 +279,8 @@ export default function App() {
         matchingIds={matchingIds}
         onStatueClick={(cid) => setFocusedId(cid)}
         onFocusedScreenPos={(pos) => setHudPos(pos)}
+        onZoomChange={setZoom}
+        cameraControlsRef={cameraControlsRef}
       />
 
       {/* TOP STATUS BAR */}
@@ -375,11 +379,11 @@ export default function App() {
       {/* BOTTOM-LEFT ZOOM & CAMERA CONTROLS */}
       <div className="camera-controls">
         <div className="zoom-group">
-          <button className="zoom-btn">−</button>
-          <span className="zoom-pct" id="zoom-pct">100%</span>
-          <button className="zoom-btn">+</button>
+          <button className="zoom-btn" title="Zoom out" onClick={() => cameraControlsRef.current?.zoomOut()}>−</button>
+          <span className="zoom-pct" id="zoom-pct">{zoom}%</span>
+          <button className="zoom-btn" title="Zoom in" onClick={() => cameraControlsRef.current?.zoomIn()}>+</button>
         </div>
-        <button className="reset-btn" title="Reset Camera">Reset</button>
+        <button className="reset-btn" title="Reset Camera" onClick={() => cameraControlsRef.current?.reset()}>Reset</button>
         <div className="carousel-nav hidden">
           <button className="car-btn">◀</button>
           <span className="car-counter" id="car-counter">1 / 24</span>

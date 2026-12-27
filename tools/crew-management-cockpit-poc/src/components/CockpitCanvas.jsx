@@ -23,6 +23,10 @@ const ZONES = {
   training:  { key: "training",  label: "Training",   color: "#E59A2B", cx: 8.4,  cz: 2.2, w: 8.8, d: 9.2 },
 }
 
+// Default camera for all views; its distance counts as 100% zoom
+const CAMERA = { alpha: Math.PI / 2, beta: Math.PI / 3.1, radius: 26, target: [0, 0.8, 0] }
+const ZOOM_STEP = 3.5
+
 // Draws the member's name onto the label texture, shrinking long names to fit.
 function drawName(texture, name) {
   const ctx = texture.getContext()
@@ -43,7 +47,7 @@ function drawName(texture, name) {
   texture.update()
 }
 
-export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", matchingIds, onStatueClick, onFocusedScreenPos }) {
+export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", matchingIds, onStatueClick, onFocusedScreenPos, onZoomChange, cameraControlsRef }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
   const draggingIdRef = useRef(null)
@@ -67,6 +71,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   onStatueClickRef.current = onStatueClick
   const onFocusedScreenPosRef = useRef(onFocusedScreenPos)
   onFocusedScreenPosRef.current = onFocusedScreenPos
+  const onZoomChangeRef = useRef(onZoomChange)
+  onZoomChangeRef.current = onZoomChange
 
   const createStatue = useCallback((member, scene) => {
     const root = new TransformNode(`ped_${member.member_id}`, scene)
@@ -218,10 +224,10 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     // Camera
     const camera = new ArcRotateCamera(
       "cam",
-      Math.PI / 2,
-      Math.PI / 3.1,
-      26,
-      new Vector3(0, 0.8, 0),
+      CAMERA.alpha,
+      CAMERA.beta,
+      CAMERA.radius,
+      new Vector3(...CAMERA.target),
       scene
     )
     camera.lowerRadiusLimit = 9
@@ -232,17 +238,27 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     camera.inertia = 0.86
     camera.attachControl(canvas, true)
 
-    const setCameraForMode = (mode) => {
-      if (mode === "carousel") {
-        camera.beta = Math.PI / 2.28
-        camera.radius = 23.5
-      } else {
-        camera.beta = Math.PI / 3.1
-        camera.radius = mode === "overlay" ? 28 : 26
+    let shownZoom = null
+    if (cameraControlsRef) {
+      const zoomTo = (radius) => {
+        camera.inertialRadiusOffset = 0
+        camera.radius = Math.min(camera.upperRadiusLimit, Math.max(camera.lowerRadiusLimit, radius))
+      }
+      cameraControlsRef.current = {
+        zoomIn: () => zoomTo(camera.radius - ZOOM_STEP),
+        zoomOut: () => zoomTo(camera.radius + ZOOM_STEP),
+        reset: () => {
+          camera.inertialAlphaOffset = 0
+          camera.inertialBetaOffset = 0
+          camera.inertialPanningX = 0
+          camera.inertialPanningY = 0
+          camera.target = new Vector3(...CAMERA.target)
+          camera.alpha = CAMERA.alpha
+          camera.beta = CAMERA.beta
+          zoomTo(CAMERA.radius)
+        },
       }
     }
-
-    setCameraForMode(layoutModeRef.current)
 
     // Lighting
     const hemi = new HemisphericLight("hemi", new Vector3(0, 1, 0), scene)
@@ -546,6 +562,11 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     // Render loop
     engine.runRenderLoop(() => {
+      const zoom = Math.round((CAMERA.radius / camera.radius) * 100)
+      if (zoom !== shownZoom) {
+        shownZoom = zoom
+        onZoomChangeRef.current?.(zoom)
+      }
       if (layoutModeRef.current === "carousel") {
         if (Math.abs(targetCarouselAngleRef.current - carouselAngleRef.current) > 0.0005) {
           carouselAngleRef.current += (targetCarouselAngleRef.current - carouselAngleRef.current) * 0.1
