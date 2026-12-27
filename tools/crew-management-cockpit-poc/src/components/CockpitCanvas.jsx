@@ -33,15 +33,29 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   const targetCarouselAngleRef = useRef(0)
   const zonePlatesRef = useRef(new Map())
 
+  // Refs for values that change during interaction, so the effect does not rebuild
+  const crewRef = useRef(crew)
+  crewRef.current = crew
+  const focusedIdRef = useRef(focusedId)
+  focusedIdRef.current = focusedId
+  const layoutModeRef = useRef(layoutMode)
+  layoutModeRef.current = layoutMode
+  const activeQuickFilterRef = useRef(activeQuickFilter)
+  activeQuickFilterRef.current = activeQuickFilter
+  const searchQueryRef = useRef(searchQuery)
+  searchQueryRef.current = searchQuery
+  const onStatueClickRef = useRef(onStatueClick)
+  onStatueClickRef.current = onStatueClick
+
   const matchesFilter = useCallback((m) => {
-    if (activeQuickFilter === "available" && m.zone !== "available") return false
-    if (activeQuickFilter === "station" && m.zone !== "station") return false
-    if (activeQuickFilter === "training" && m.zone !== "training") return false
-    if (activeQuickFilter === "lvl3" && m.clearance_level < 3) return false
-    const q = searchQuery.trim().toLowerCase()
+    if (activeQuickFilterRef.current === "available" && m.zone !== "available") return false
+    if (activeQuickFilterRef.current === "station" && m.zone !== "station") return false
+    if (activeQuickFilterRef.current === "training" && m.zone !== "training") return false
+    if (activeQuickFilterRef.current === "lvl3" && m.clearance_level < 3) return false
+    const q = searchQueryRef.current.trim().toLowerCase()
     if (q && !`${m.name || ""} ${(m.skills || []).join(" ")}`.toLowerCase().includes(q)) return false
     return true
-  }, [activeQuickFilter, searchQuery])
+  }, [])
 
   const createStatue = useCallback((member, scene) => {
     const root = new TransformNode(`ped_${member.member_id}`, scene)
@@ -201,13 +215,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       }
     }
 
-    setCameraForMode(layoutMode)
-
-    // Dispose old statues from a previous scene so they aren't reused on disposed meshes
-    statuesRef.current.forEach((obj) => {
-      obj.root.dispose()
-    })
-    statuesRef.current.clear()
+    setCameraForMode(layoutModeRef.current)
 
     // Lighting
     const hemi = new HemisphericLight("hemi", new Vector3(0, 1, 0), scene)
@@ -291,7 +299,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     holoBeamMat.backFaceCulling = false
     holoBeam.material = holoBeamMat
 
-    emitterGroup.setEnabled(layoutMode === "ring" || layoutMode === "carousel")
+    emitterGroup.setEnabled(layoutModeRef.current === "ring" || layoutModeRef.current === "carousel")
 
     // === Zone plates ===
     Object.values(ZONES).forEach((z) => {
@@ -317,7 +325,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     // Handle zone change via API
     const handleZoneChange = async (memberId, newZone) => {
-      const m = crew.find((x) => x.member_id === memberId)
+      const m = crewRef.current.find((x) => x.member_id === memberId)
       if (!m || m.zone === newZone) return
       try {
         await updateCrewMember(memberId, { zone: newZone })
@@ -327,25 +335,48 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       }
     }
 
+    // Wobble animation for a focused statue
+    const wobbleRefs = new Map()
+    const startWobble = (memberId, root) => {
+      if (wobbleRefs.has(memberId)) return
+      const startY = root.position.y
+      let anim = null
+      const tick = () => {
+        const t = performance.now() * 0.005
+        root.position.y = startY + Math.sin(t * 4) * 0.12
+        root.rotation.z = Math.sin(t * 3) * 0.06
+        anim = requestAnimationFrame(tick)
+      }
+      tick()
+      wobbleRefs.set(memberId, anim)
+    }
+    const stopWobble = (memberId) => {
+      const anim = wobbleRefs.get(memberId)
+      if (anim) {
+        cancelAnimationFrame(anim)
+        wobbleRefs.delete(memberId)
+      }
+    }
+
     // Layout all statues
     const layoutCrew = () => {
       const counts = { available: 0, station: 0, training: 0 }
       const colsUnified = 6
       const spacingX = 2.65
       const spacingZ = 2.55
-      const rowsUnified = Math.ceil(crew.length / colsUnified)
-      const ringMembers = crew.filter((c) => c.member_id !== draggingIdRef.current)
+      const rowsUnified = Math.ceil(crewRef.current.length / colsUnified)
+      const ringMembers = crewRef.current.filter((c) => c.member_id !== draggingIdRef.current)
       const crowdRadius = Math.max(9.8, ringMembers.length * 0.46)
-      const carouselRadius = Math.max(9.8, crew.length * 0.48)
+      const carouselRadius = Math.max(9.8, crewRef.current.length * 0.48)
 
-      const lucidHoverMode = layoutMode === "overlay" || layoutMode === "carousel"
+      const lucidHoverMode = layoutModeRef.current === "overlay" || layoutModeRef.current === "carousel"
       const hoverHeight = 3.9
       const timeSec = performance.now() * 0.0014
       const breath = Math.sin(timeSec * 0.9) * 0.08
 
       let ringIdx = 0
 
-      crew.forEach((m) => {
+      crewRef.current.forEach((m) => {
         const zoneKey = m.zone || "available"
         counts[zoneKey] += 1
         let obj = statuesRef.current.get(m.member_id)
@@ -359,10 +390,10 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         let isFrontCarousel = false
         let isHovering = false
 
-        if (m.member_id === draggingIdRef.current && (layoutMode === "ring" || layoutMode === "overlay")) {
+        if (m.member_id === draggingIdRef.current && (layoutModeRef.current === "ring" || layoutModeRef.current === "overlay")) {
           pos = new Vector3(0, 0.42, 0)
           rotY = Math.PI
-        } else if (layoutMode === "overlay") {
+        } else if (layoutModeRef.current === "overlay") {
           const step = (Math.PI * 2) / Math.max(1, ringMembers.length)
           const angle = ringIdx * step
           ringIdx += 1
@@ -370,14 +401,14 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           pos = new Vector3(Math.cos(angle) * crowdRadius, hoverHeight + bob, Math.sin(angle) * crowdRadius)
           rotY = -angle - Math.PI / 2
           isHovering = true
-        } else if (layoutMode === "ring") {
+        } else if (layoutModeRef.current === "ring") {
           const step = (Math.PI * 2) / Math.max(1, ringMembers.length)
           const angle = ringIdx * step
           ringIdx += 1
           pos = new Vector3(Math.cos(angle) * crowdRadius, 0, Math.sin(angle) * crowdRadius)
           rotY = -angle - Math.PI / 2
-        } else if (layoutMode === "carousel") {
-          const step = (Math.PI * 2) / Math.max(1, crew.length)
+        } else if (layoutModeRef.current === "carousel") {
+          const step = (Math.PI * 2) / Math.max(1, crewRef.current.length)
           const angle = ringIdx * step + carouselAngleRef.current + Math.PI / 2
           ringIdx += 1
           const bob = Math.sin(timeSec + ringIdx * 0.55) * 0.2
@@ -385,7 +416,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           rotY = -angle + Math.PI / 2
           isFrontCarousel = Math.sin(angle) > 0.9
           isHovering = true
-        } else if (layoutMode === "unified") {
+        } else if (layoutModeRef.current === "unified") {
           const r = Math.floor(ringIdx / colsUnified)
           const c = ringIdx % colsUnified
           ringIdx += 1
@@ -400,7 +431,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           const idx2 = counts[zoneKey] - 1
           const r2 = Math.floor(idx2 / cols)
           const c2 = idx2 % cols
-          const rowsEst = Math.max(1, Math.ceil(crew.filter((x) => x.zone === zoneKey).length / cols))
+          const rowsEst = Math.max(1, Math.ceil(crewRef.current.filter((x) => x.zone === zoneKey).length / cols))
           const ox2 = -((cols - 1) * sx) / 2
           const oz2 = -((rowsEst - 1) * sz) / 2
           const z = ZONES[zoneKey]
@@ -422,8 +453,9 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         obj.root.rotation.y = rotY
 
         const col = Color3.FromHexString(ZONES[zoneKey].color)
+        const focused = m.member_id === focusedIdRef.current
         const highlight =
-          m.member_id === focusedId ||
+          focused ||
           m.member_id === draggingIdRef.current ||
           isFrontCarousel ||
           m.member_id === draggingIdRef.current
@@ -436,6 +468,14 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         const filterMatch = matchesFilter(m)
         const isFilteredOut = !filterMatch && !highlight && m.member_id !== draggingIdRef.current
         const isLucid = (isHovering && !highlight && m.member_id !== draggingIdRef.current) || isDraftStage
+
+        // Wobble focused statue
+        if (focused) {
+          startWobble(m.member_id, obj.root)
+        } else {
+          stopWobble(m.member_id)
+        }
+
         obj.root.getChildMeshes().forEach((child) => {
           if (child.name.startsWith("sm_")) {
             child.material.alpha = isDraftStage ? 0.34 : isFilteredOut ? 0.16 : isLucid ? 0.44 : isHovering ? 0.88 : 1.0
@@ -463,11 +503,11 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         plateObj.mat.emissiveColor = isHover
           ? Color3.FromHexString(z.color).scale(0.55)
           : plateObj.col.scale(0.18)
-        plateObj.mat.alpha = isHover ? 0.85 : layoutMode === "zones" ? 0.55 : 0.0
+        plateObj.mat.alpha = isHover ? 0.85 : layoutModeRef.current === "zones" ? 0.55 : 0.0
       })
 
       // Podium visibility: ring + carousel only
-      emitterGroup.setEnabled(layoutMode === "ring" || layoutMode === "carousel")
+      emitterGroup.setEnabled(layoutModeRef.current === "ring" || layoutModeRef.current === "carousel")
       if (emitterGroup.isEnabled()) {
         emitterRing.rotation.y += 0.015
         holoBeam.rotation.y -= 0.012
@@ -476,7 +516,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     // Wheel -> spin carousel
     const onWheel = (e) => {
-      if (layoutMode !== "carousel") return
+      if (layoutModeRef.current !== "carousel") return
       e.preventDefault()
       targetCarouselAngleRef.current += e.deltaY * 0.0018
     }
@@ -488,7 +528,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         const pick = pi.pickInfo
         if (pick && pick.hit && pick.pickedMesh && pick.pickedMesh.metadata && pick.pickedMesh.metadata.crewId) {
           const cid = pick.pickedMesh.metadata.crewId
-          if (onStatueClick) onStatueClick(cid)
+          if (onStatueClickRef.current) onStatueClickRef.current(cid)
           draggingIdRef.current = cid
           camera.detachControl(canvas)
           const obj = statuesRef.current.get(cid)
@@ -507,7 +547,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         }
       } else if (pi.type === PointerEventTypes.POINTERUP) {
         if (draggingIdRef.current) {
-          const m = crew.find((x) => x.member_id === draggingIdRef.current)
+          const m = crewRef.current.find((x) => x.member_id === draggingIdRef.current)
           if (m && hoverZoneKeyRef.current && hoverZoneKeyRef.current !== m.zone) {
             handleZoneChange(draggingIdRef.current, hoverZoneKeyRef.current)
           }
@@ -529,7 +569,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     // Render loop
     engine.runRenderLoop(() => {
-      if (layoutMode === "carousel") {
+      if (layoutModeRef.current === "carousel") {
         if (Math.abs(targetCarouselAngleRef.current - carouselAngleRef.current) > 0.0005) {
           carouselAngleRef.current += (targetCarouselAngleRef.current - carouselAngleRef.current) * 0.1
         }
@@ -546,7 +586,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       window.removeEventListener("resize", handleResize)
       engine.dispose()
     }
-  }, [crew, focusedId, layoutMode, matchesFilter, createStatue, onStatueClick])
+  }, [createStatue, matchesFilter])
 
   return <canvas ref={canvasRef} className="render-canvas" />
 }
