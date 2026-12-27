@@ -338,7 +338,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     }
 
     // Wobble animation for a focused statue
-    const wobbleRefs = new Map()
+    const wobblingIdRef = useRef(null)
+  const wobbleRefs = new Map()
     const startWobble = (memberId, root) => {
       if (wobbleRefs.has(memberId)) return
       const startY = root.position.y
@@ -471,8 +472,10 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         const isFilteredOut = !filterMatch && !highlight && m.member_id !== draggingIdRef.current
         const isLucid = (isHovering && !highlight && m.member_id !== draggingIdRef.current) || isDraftStage
 
-        // Wobble focused statue
-        if (focused) {
+        // Wobble only the clicked statue, stop once HUD is open
+        const isWobbling = m.member_id === wobblingIdRef.current
+        const isHudOpen = focusedIdRef.current === wobblingIdRef.current && focusedIdRef.current !== null
+        if (isWobbling && !isHudOpen) {
           startWobble(m.member_id, obj.root)
         } else {
           stopWobble(m.member_id)
@@ -531,6 +534,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         if (pick && pick.hit && pick.pickedMesh && pick.pickedMesh.metadata && pick.pickedMesh.metadata.crewId) {
           const cid = pick.pickedMesh.metadata.crewId
           if (onStatueClickRef.current) onStatueClickRef.current(cid)
+          wobblingIdRef.current = cid
+          startWobble(cid, statuesRef.current.get(cid)?.root)
           draggingIdRef.current = cid
           camera.detachControl(canvas)
           const obj = statuesRef.current.get(cid)
