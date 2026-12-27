@@ -159,15 +159,14 @@ export default function App() {
   const zones = { available: 0, station: 0, training: 0 }
   members.forEach((m) => { zones[m.zone || "available"] += 1 })
 
-  const filtered = members.filter((m) => {
-    if (activeQuickFilter === "available" && m.zone !== "available") return false
-    if (activeQuickFilter === "station" && m.zone !== "station") return false
-    if (activeQuickFilter === "training" && m.zone !== "training") return false
+  // Members matching the quick filter and the search; the canvas dims all others
+  const query = searchQuery.trim().toLowerCase()
+  const roleNameById = Object.fromEntries(Object.entries(roleIdByName).map(([name, id]) => [id, name]))
+  const matchingIds = new Set(members.filter((m) => {
     if (activeQuickFilter === "lvl3" && m.clearance_level < 3) return false
-    const q = searchQuery.trim().toLowerCase()
-    if (q && !`${m.name} ${m.skills?.join(" ")}`.toLowerCase().includes(q)) return false
-    return true
-  })
+    if (["available", "station", "training"].includes(activeQuickFilter) && (m.zone || "available") !== activeQuickFilter) return false
+    return [m.name, roleNameById[m.role_id], ...(m.skills || [])].join("\n").toLowerCase().includes(query)
+  }).map((m) => m.member_id))
 
   async function handleCreate() {
     try {
@@ -250,8 +249,7 @@ export default function App() {
         crew={members}
         focusedId={focusedId}
         layoutMode={layoutMode}
-        activeQuickFilter={activeQuickFilter}
-        searchQuery={searchQuery}
+        matchingIds={matchingIds}
         onStatueClick={(cid) => setFocusedId(cid)}
         onFocusedScreenPos={(pos) => setHudPos(pos)}
       />
@@ -290,7 +288,17 @@ export default function App() {
         </div>
 
         <div className="controls">
-          <button className="btn-icon" title="Filter crew">🔍</button>
+          <button
+            className="btn-icon"
+            title="Search crew"
+            aria-expanded={searchOpen}
+            onClick={() => {
+              if (searchOpen) setSearchQuery("") // no hidden search may keep dimming statues
+              setSearchOpen(!searchOpen)
+            }}
+          >
+            🔍
+          </button>
           <button
             className="btn-layout"
             title="Switch layout"
@@ -324,7 +332,6 @@ export default function App() {
           { key: "station", label: "On Station" },
           { key: "training", label: "Training" },
           { key: "lvl3", label: "L3+ Clearance" },
-          { key: "machine", label: "On Machine" },
         ].map((f) => {
           const isActive = activeQuickFilter === f.key
           return (

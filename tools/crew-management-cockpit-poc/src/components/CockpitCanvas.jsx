@@ -43,7 +43,7 @@ function drawName(texture, name) {
   texture.update()
 }
 
-export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "", onStatueClick, onFocusedScreenPos }) {
+export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", matchingIds, onStatueClick, onFocusedScreenPos }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
   const draggingIdRef = useRef(null)
@@ -61,24 +61,12 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   focusedIdRef.current = focusedId
   const layoutModeRef = useRef(layoutMode)
   layoutModeRef.current = layoutMode
-  const activeQuickFilterRef = useRef(activeQuickFilter)
-  activeQuickFilterRef.current = activeQuickFilter
-  const searchQueryRef = useRef(searchQuery)
-  searchQueryRef.current = searchQuery
+  const matchingIdsRef = useRef(matchingIds)
+  matchingIdsRef.current = matchingIds
   const onStatueClickRef = useRef(onStatueClick)
   onStatueClickRef.current = onStatueClick
   const onFocusedScreenPosRef = useRef(onFocusedScreenPos)
   onFocusedScreenPosRef.current = onFocusedScreenPos
-
-  const matchesFilter = useCallback((m) => {
-    if (activeQuickFilterRef.current === "available" && m.zone !== "available") return false
-    if (activeQuickFilterRef.current === "station" && m.zone !== "station") return false
-    if (activeQuickFilterRef.current === "training" && m.zone !== "training") return false
-    if (activeQuickFilterRef.current === "lvl3" && m.clearance_level < 3) return false
-    const q = searchQueryRef.current.trim().toLowerCase()
-    if (q && !`${m.name || ""} ${(m.skills || []).join(" ")}`.toLowerCase().includes(q)) return false
-    return true
-  }, [])
 
   const createStatue = useCallback((member, scene) => {
     const root = new TransformNode(`ped_${member.member_id}`, scene)
@@ -216,7 +204,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     labelMat.backFaceCulling = false
     label.material = labelMat
 
-    return { root, ringMat, dropBeamMat, zoneCol, label, labelTexture, labelName: member.name }
+    return { root, statueMat, plinthMat, ringMat, dropBeamMat, zoneCol, label, labelTexture, labelName: member.name }
   }, [])
 
   useEffect(() => {
@@ -494,10 +482,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
           ? Color3.FromHexString("#18C4D8")
           : col
 
-        const isDraftStage = m.member_id === draggingIdRef.current
-        const filterMatch = matchesFilter(m)
-        const isFilteredOut = !filterMatch && !highlight && m.member_id !== draggingIdRef.current
-        const isLucid = (isHovering && !highlight && m.member_id !== draggingIdRef.current) || isDraftStage
+        const filterMatch = matchingIdsRef.current?.has(m.member_id) ?? true
+        const isFilteredOut = !filterMatch && !focused // the open card's statue stays visible
 
         // Wobble only the statue whose HUD is open; stop immediately when HUD closes
         const isWobbling = m.member_id === focusedIdRef.current && focusedIdRef.current !== null
@@ -513,22 +499,11 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         }
         obj.label.visibility = isFilteredOut ? 0.16 : 1
 
-        obj.root.getChildMeshes().forEach((child) => {
-          if (child.name.startsWith("sm_")) {
-            child.material.alpha = isDraftStage ? 0.34 : isFilteredOut ? 0.16 : isLucid ? 0.44 : isHovering ? 0.88 : 1.0
-            child.material.emissiveColor = isDraftStage
-              ? Color3.FromHexString("#18C4D8").scale(0.55)
-              : isHovering
-              ? highlight
-                ? Color3.FromHexString("#18C4D8").scale(0.38)
-                : col.scale(0.24)
-              : new Color3(0, 0, 0)
-          }
-          if (child.name.startsWith("pm_")) {
-            child.material.alpha = isDraftStage ? 0.28 : isFilteredOut ? 0.14 : isLucid ? 0.34 : isHovering ? 0.78 : 1.0
-          }
-        })
-        obj.dropBeamMat.alpha = isHovering ? (highlight ? 0.24 : isFilteredOut ? 0.02 : 0.1) : 0.0
+        const alpha = isFilteredOut ? 0.16 : 1
+        obj.statueMat.alpha = alpha
+        obj.plinthMat.alpha = alpha
+        obj.ringMat.alpha = alpha
+        obj.dropBeamMat.alpha = isHovering ? (isFilteredOut ? 0.02 : highlight ? 0.24 : 0.1) : 0.0
         obj.dropBeamMat.emissiveColor = highlight ? Color3.FromHexString("#18C4D8") : col
       })
 
@@ -623,7 +598,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
       window.removeEventListener("resize", handleResize)
       engine.dispose()
     }
-  }, [createStatue, matchesFilter])
+  }, [createStatue])
 
   return <canvas ref={canvasRef} className="render-canvas" />
 }
