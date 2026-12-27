@@ -59,6 +59,16 @@ function SavedInput({ value, onSave, keepFocus = false, ...props }) {
   )
 }
 
+// Applies one live change to the member list
+function applyCrewEvent(members, { event, member }) {
+  if (!member) return members
+  if (event === "deleted") return members.filter((x) => x.member_id !== member.member_id)
+  if (event !== "created" && event !== "updated") return members
+  return members.some((x) => x.member_id === member.member_id)
+    ? members.map((x) => x.member_id === member.member_id ? { ...x, ...member } : x)
+    : [...members, member]
+}
+
 export default function App() {
   const [members, setMembers] = useState([])
   const membersRef = useRef(members)
@@ -104,12 +114,18 @@ export default function App() {
     let cancelled = false
     let stream
 
-    async function load() {
+    let latestLoad = 0
+    let eventsWhileLoading = null // the list being loaded may be older than these
+    let eventNumber = 0
+
+    async function loadMembers() {
+      const thisLoad = ++latestLoad
+      eventsWhileLoading = []
       try {
         setStatus("Verbinde…")
         const list = await fetchCrewMembers()
-        if (!cancelled) {
-          setMembers(list)
+        if (!cancelled && thisLoad === latestLoad) {
+          setMembers(eventsWhileLoading.reduce(applyCrewEvent, list))
           setStatus(`${list.length} Mitglieder geladen`)
         }
       } catch (err) {
@@ -117,8 +133,12 @@ export default function App() {
           setError(err.message)
           setStatus("Fehler beim Laden")
         }
+      } finally {
+        if (thisLoad === latestLoad) eventsWhileLoading = null
       }
+    }
 
+    async function loadRoles() {
       try {
         const roles = await fetchRoleLov()
         if (!cancelled) setRoleIdByName(roles)
@@ -127,16 +147,20 @@ export default function App() {
       }
     }
 
-    load()
+    loadMembers()
+    loadRoles()
 
     stream = subscribeCrewEvents(
       (payload) => {
         const data = payload.data || {}
         if (!cancelled) {
-          setStatus(`Crew-Event: ${payload.type}`)
+          eventsWhileLoading?.push(data)
+          setMembers((prev) => applyCrewEvent(prev, data))
+          if (data.event === "deleted") setFocusedId((id) => (id === data.member?.member_id ? null : id))
+          setStatus(`Crew-Event: ${data.event}`)
           const evt = {
-            id: `evt-${Date.now()}`,
-            type: payload.type,
+            id: `evt-${++eventNumber}`,
+            type: `crew ${data.event}`,
             subject: data.member?.name || data.machine || "crew",
             time: new Date().toLocaleTimeString([], { hour12: false }),
             data,
@@ -148,6 +172,7 @@ export default function App() {
       (s) => {
         if (!cancelled) setStatus(s)
       },
+      loadMembers,
     )
 
     return () => {
@@ -179,7 +204,7 @@ export default function App() {
         focus: "Onboarding",
         progress: 0,
       })
-      setMembers((prev) => [...prev, member])
+      setMembers((prev) => applyCrewEvent(prev, { event: "created", member })) // the live event may be first
       setStatus(`Erstellt: ${member.name}`)
     } catch (err) {
       setError(err.message)

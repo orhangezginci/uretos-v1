@@ -62,8 +62,10 @@ export async function deleteCrewMember(memberId) {
   return true
 }
 
-export function subscribeCrewEvents(onCrewEvent, onStatusChange) {
+// onConnected runs on every (re)connect: events sent in between are lost, so reload then
+export function subscribeCrewEvents(onCrewEvent, onStatusChange, onConnected) {
   let eventSource = null
+  let retryTimer = null
 
   function connectSSE() {
     if (eventSource) {
@@ -76,6 +78,7 @@ export function subscribeCrewEvents(onCrewEvent, onStatusChange) {
 
     es.addEventListener("connected", () => {
       if (onStatusChange) onStatusChange("SSE verbunden")
+      if (onConnected) onConnected()
     })
 
     es.addEventListener("message", (event) => {
@@ -94,7 +97,11 @@ export function subscribeCrewEvents(onCrewEvent, onStatusChange) {
 
     es.onerror = () => {
       if (onStatusChange) onStatusChange("SSE unterbrochen")
-      eventSource = null
+      // The browser retries lost connections itself, but gives up after an HTTP error
+      if (es.readyState === EventSource.CLOSED) {
+        clearTimeout(retryTimer)
+        retryTimer = setTimeout(connectSSE, 3000)
+      }
     }
   }
 
@@ -102,6 +109,7 @@ export function subscribeCrewEvents(onCrewEvent, onStatusChange) {
 
   return {
     close: () => {
+      clearTimeout(retryTimer)
       if (eventSource) {
         eventSource.close()
         eventSource = null
