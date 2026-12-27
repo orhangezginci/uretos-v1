@@ -23,6 +23,26 @@ const ZONES = {
   training:  { key: "training",  label: "Training",   color: "#E59A2B", cx: 8.4,  cz: 2.2, w: 8.8, d: 9.2 },
 }
 
+// Draws the member's name onto the label texture, shrinking long names to fit.
+function drawName(texture, name) {
+  const ctx = texture.getContext()
+  const { width, height } = texture.getSize()
+  ctx.clearRect(0, 0, width, height)
+  let size = 66
+  do {
+    ctx.font = `600 ${size}px sans-serif`
+    size -= 2
+  } while (ctx.measureText(name).width > width - 40 && size > 40)
+  const boxWidth = Math.min(width, ctx.measureText(name).width + 40)
+  ctx.fillStyle = "rgba(8, 13, 17, 0.82)"
+  ctx.fillRect((width - boxWidth) / 2, 12, boxWidth, height - 24)
+  ctx.fillStyle = "#E8F1F5"
+  ctx.textAlign = "center"
+  ctx.textBaseline = "middle"
+  ctx.fillText(name, width / 2, height / 2, width - 40) // squeezes very long names
+  texture.update()
+}
+
 export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "", onStatueClick, onFocusedScreenPos }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
@@ -180,7 +200,23 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     dropBeam.material = dropBeamMat
     dropBeam.isPickable = false
 
-    return { root, ringMat, dropBeamMat, zoneCol }
+    // Name label above the head, always facing the camera
+    const label = MeshBuilder.CreatePlane(`nl_${member.member_id}`, { width: 2.9, height: 0.6 }, scene)
+    label.position.y = 2.52
+    label.parent = root
+    label.billboardMode = TransformNode.BILLBOARDMODE_ALL
+    tagMeta(label)
+    const labelTexture = new DynamicTexture(`nlt_${member.member_id}`, { width: 512, height: 106 }, scene, true)
+    labelTexture.hasAlpha = true
+    drawName(labelTexture, member.name || "")
+    const labelMat = new StandardMaterial(`nlm_${member.member_id}`, scene)
+    labelMat.emissiveTexture = labelTexture
+    labelMat.opacityTexture = labelTexture
+    labelMat.disableLighting = true
+    labelMat.backFaceCulling = false
+    label.material = labelMat
+
+    return { root, ringMat, dropBeamMat, zoneCol, label, labelTexture, labelName: member.name }
   }, [])
 
   useEffect(() => {
@@ -461,6 +497,12 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         } else {
           stopWobble(m.member_id)
         }
+
+        if (obj.labelName !== m.name) {
+          drawName(obj.labelTexture, m.name || "")
+          obj.labelName = m.name
+        }
+        obj.label.visibility = isFilteredOut ? 0.16 : 1
 
         obj.root.getChildMeshes().forEach((child) => {
           if (child.name.startsWith("sm_")) {
