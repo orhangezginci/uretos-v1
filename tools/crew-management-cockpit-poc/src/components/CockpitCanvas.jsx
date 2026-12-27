@@ -34,6 +34,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   const zonePlatesRef = useRef(new Map())
   const wobbleRefs = new Map()
   const pointerDownRef = useRef({ cid: null, x: 0, y: 0, t: 0 })
+  const lastFocusedIdRef = useRef(null)
   const DRAG_THRESHOLD_PX = 8
 
   // Refs for values that change during interaction, so the effect does not rebuild
@@ -593,31 +594,40 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         }
       }
       layoutCrew()
-      // Project focused statue to screen coords for HUD placement
-      const focused = crewRef.current.find((m) => m.member_id === focusedIdRef.current)
-      if (focused && onFocusedScreenPosRef.current) {
-        const obj = statuesRef.current.get(focused.member_id)
-        if (obj) {
-          const worldPos = obj.root.position.clone()
-          worldPos.y += 2.6
-          const rw = engine.getRenderWidth()
-          const rh = engine.getRenderHeight()
-          const vp = camera.viewport.toGlobal(rw, rh)
-          const proj = Vector3.Project(worldPos, Matrix.Identity(), scene.getTransformMatrix(), vp)
-          if (proj.z >= 0 && proj.z <= 1) {
-            onFocusedScreenPos({
-              x: (proj.x / rw) * window.innerWidth,
-              y: (proj.y / rh) * window.innerHeight,
-              visible: true,
-            })
+      // Project focused statue to screen coords for HUD placement — only when focusedId changes
+      // so the HUD stays fixed while the statue wobbles behind it
+      const focusedIdNow = focusedIdRef.current
+      if (focusedIdNow !== lastFocusedIdRef.current) {
+        lastFocusedIdRef.current = focusedIdNow
+        if (focusedIdNow && onFocusedScreenPosRef.current) {
+          const focused = crewRef.current.find((m) => m.member_id === focusedIdNow)
+          if (focused) {
+            const obj = statuesRef.current.get(focused.member_id)
+            if (obj) {
+              const worldPos = obj.root.position.clone()
+              worldPos.y += 2.6
+              const rw = engine.getRenderWidth()
+              const rh = engine.getRenderHeight()
+              const vp = camera.viewport.toGlobal(rw, rh)
+              const proj = Vector3.Project(worldPos, Matrix.Identity(), scene.getTransformMatrix(), vp)
+              if (proj.z >= 0 && proj.z <= 1) {
+                onFocusedScreenPos({
+                  x: (proj.x / rw) * window.innerWidth,
+                  y: (proj.y / rh) * window.innerHeight,
+                  visible: true,
+                })
+              } else {
+                onFocusedScreenPos({ visible: false })
+              }
+            } else {
+              onFocusedScreenPos({ visible: false })
+            }
           } else {
             onFocusedScreenPos({ visible: false })
           }
         } else {
           onFocusedScreenPos({ visible: false })
         }
-      } else {
-        onFocusedScreenPos({ visible: false })
       }
       scene.render()
     })
