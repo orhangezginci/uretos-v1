@@ -24,6 +24,7 @@ export default function App() {
   const [eventCount, setEventCount] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
   const [roleIdByName, setRoleIdByName] = useState({})
+  const [hudPos, setHudPos] = useState({ x: 0, y: 0, visible: false })
 
   useEffect(() => {
     let cancelled = false
@@ -124,6 +125,7 @@ export default function App() {
         activeQuickFilter={activeQuickFilter}
         searchQuery={searchQuery}
         onStatueClick={(cid) => setFocusedId(cid)}
+        onFocusedScreenPos={(pos) => setHudPos(pos)}
       />
 
       {/* TOP STATUS BAR */}
@@ -270,8 +272,15 @@ export default function App() {
       </div>
 
       {/* FOCUSED IN-PLACE INSPECTOR CARD */}
-      {m && (
-        <aside id="focused-card" className="focused-card flex">
+      {m && hudPos.visible && (
+        <aside
+          id="focused-card"
+          className="focused-card flex"
+          style={{
+            left: Math.min(window.innerWidth - 340, Math.max(0, hudPos.x + 20)),
+            top: Math.max(0, hudPos.y - 160),
+          }}
+        >
           <div className="fc-head">
             <div className="fc-meta">
               <div className="fc-id-row">

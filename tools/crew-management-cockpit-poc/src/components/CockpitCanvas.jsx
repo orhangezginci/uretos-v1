@@ -24,7 +24,7 @@ const ZONES = {
   training:  { key: "training",  label: "Training",   color: "#E59A2B", cx: 8.4,  cz: 2.2, w: 8.8, d: 9.2 },
 }
 
-export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "", onStatueClick }) {
+export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode = "ring", activeQuickFilter = "all", searchQuery = "", onStatueClick, onFocusedScreenPos }) {
   const canvasRef = useRef(null)
   const statuesRef = useRef(new Map())
   const draggingIdRef = useRef(null)
@@ -46,6 +46,8 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
   searchQueryRef.current = searchQuery
   const onStatueClickRef = useRef(onStatueClick)
   onStatueClickRef.current = onStatueClick
+  const onFocusedScreenPosRef = useRef(onFocusedScreenPos)
+  onFocusedScreenPosRef.current = onFocusedScreenPos
 
   const matchesFilter = useCallback((m) => {
     if (activeQuickFilterRef.current === "available" && m.zone !== "available") return false
@@ -575,6 +577,32 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
         }
       }
       layoutCrew()
+      // Project focused statue to screen coords for HUD placement
+      const focused = crewRef.current.find((m) => m.member_id === focusedIdRef.current)
+      if (focused && onFocusedScreenPosRef.current) {
+        const obj = statuesRef.current.get(focused.member_id)
+        if (obj) {
+          const worldPos = obj.root.position.clone()
+          worldPos.y += 2.6
+          const rw = engine.getRenderWidth()
+          const rh = engine.getRenderHeight()
+          const vp = camera.viewport.toGlobal(rw, rh)
+          const proj = Vector3.Project(worldPos, Matrix.Identity(), scene.getTransformMatrix(), vp)
+          if (proj.z >= 0 && proj.z <= 1) {
+            onFocusedScreenPos({
+              x: (proj.x / rw) * window.innerWidth,
+              y: (proj.y / rh) * window.innerHeight,
+              visible: true,
+            })
+          } else {
+            onFocusedScreenPos({ visible: false })
+          }
+        } else {
+          onFocusedScreenPos({ visible: false })
+        }
+      } else {
+        onFocusedScreenPos({ visible: false })
+      }
       scene.render()
     })
 

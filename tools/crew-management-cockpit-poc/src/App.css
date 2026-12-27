@@ -612,9 +612,7 @@ html, body {
 
 /* FOCUSED IN-PLACE INSPECTOR CARD */
 .focused-card {
-  position: fixed;
-  top: 80px;
-  right: 16px;
+  position: absolute;
   z-index: 40;
   width: 320px;
   border-radius: 16px;
@@ -627,9 +625,14 @@ html, body {
   box-shadow: 0 0 0 1px rgba(24, 196, 216, 0.35), 0 0 36px rgba(24, 196, 216, 0.16), 0 24px 60px rgba(0, 0, 0, 0.78);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
+  pointer-events: auto;
 }
 
 .focused-card.hidden { display: none; }
+
+.focused-card.visible {
+  /* positioned by JS via inline style */
+}
 
 .fc-head {
   display: flex;
