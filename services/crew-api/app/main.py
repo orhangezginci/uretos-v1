@@ -2,7 +2,7 @@
 crew-api
 
 REST interface of the crew management module. No database access and no business rules:
-it sends commands over RabbitMQ and returns the reply event as the HTTP response.
+it sends commands and queries over RabbitMQ and returns the reply as the HTTP response.
 """
 from __future__ import annotations
 
@@ -53,8 +53,7 @@ def _add_cors_headers(response):
     return response
 
 
-def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, success_type: str, failure_type: str,
-                             messagetype: str = "command"):
+def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, success_type: str, failure_type: str):
     """Sends a command and returns the matching success or failure event, or None on timeout."""
     correlation_id = str(uuid.uuid4())
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
@@ -71,7 +70,7 @@ def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, succ
             source=SOURCE,
             data=data,
             tenant_id=tenant_id,
-            messagetype=messagetype,
+            messagetype="command",
             correlation_id=correlation_id,
         )
         channel.basic_publish(
@@ -95,6 +94,47 @@ def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, succ
         connection.close()
 
 
+def query_rpc(query_type: str, data: dict, tenant_id: str):
+    """RabbitMQ RPC via Direct-Reply-To, like gateway-api. Returns the reply, or None on timeout."""
+    correlation_id = str(uuid.uuid4())
+    connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
+    try:
+        channel = connection.channel()
+        channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
+        replies = []
+
+        def on_response(_ch, _method, properties, body):
+            if properties.correlation_id == correlation_id:
+                replies.append(json.loads(body))
+
+        channel.basic_consume(queue="amq.rabbitmq.reply-to", on_message_callback=on_response, auto_ack=True)
+        envelope = build_envelope(
+            event_type=query_type,
+            source=SOURCE,
+            data=data,
+            tenant_id=tenant_id,
+            messagetype="query",
+            correlation_id=correlation_id,
+        )
+        channel.basic_publish(
+            exchange=EXCHANGE,
+            routing_key=query_type,
+            body=json.dumps(envelope).encode("utf-8"),
+            properties=pika.BasicProperties(
+                content_type="application/json",
+                reply_to="amq.rabbitmq.reply-to",
+                correlation_id=correlation_id,
+            ),
+        )
+
+        deadline = time.monotonic() + TIMEOUT_SECONDS
+        while not replies and (remaining := deadline - time.monotonic()) > 0:
+            connection.process_data_events(time_limit=remaining)
+        return replies[0] if replies else None
+    finally:
+        connection.close()
+
+
 @app.route("/api/v1/crew/healthz", methods=["GET"])
 def healthz():
     return jsonify({"status": "ok", "service": "crew-api"})
@@ -107,14 +147,7 @@ def list_crew():
         return jsonify({"error": "'tenant_id' is required."}), 400
 
     try:
-        reply = publish_command_and_wait(
-            "uretos.crew.query.list",
-            {},
-            tenant_id,
-            "uretos.crew.query.listed",
-            "uretos.crew.query.list_failed",
-            messagetype="query",
-        )
+        reply = query_rpc("uretos.crew.query.list", {"tenant_id": tenant_id}, tenant_id)
     except pika.exceptions.AMQPError:
         log.exception("RabbitMQ not reachable")
         return jsonify({"error": "Message broker not reachable."}), 503
@@ -123,11 +156,11 @@ def list_crew():
         return jsonify({"error": "No reply from crew-query-service."}), 504
 
     data = reply["data"]
-    if reply["type"] == "uretos.crew.query.list_failed":
-        status = ERROR_STATUS.get(data.get("error_code"), 500)
-        return jsonify({"error": data.get("reason"), "error_code": data.get("error_code")}), status
+    if data.get("error_code"):
+        status = ERROR_STATUS.get(data["error_code"], 500)
+        return jsonify({"error": data.get("error"), "error_code": data["error_code"]}), status
 
-    return jsonify({"members": data["members"], "requirements": data.get("requirements", [])}), 200
+    return jsonify({"members": data["members"], "requirements": data["requirements"]}), 200
 
 
 @app.route("/api/v1/crew", methods=["POST"])
