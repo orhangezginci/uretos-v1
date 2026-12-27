@@ -47,6 +47,11 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     const root = new TransformNode(`ped_${member.member_id}`, scene)
     root.metadata = { crewId: member.member_id }
 
+    const tagMeta = (mesh) => {
+      mesh.metadata = { crewId: member.member_id }
+      mesh.isPickable = true
+    }
+
     const z = ZONES[member.zone || "available"]
     const zoneCol = Color3.FromHexString(z.color)
 
@@ -58,7 +63,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     )
     baseBottom.position.y = 0.1
     baseBottom.parent = root
-    baseBottom.isPickable = true
+    tagMeta(baseBottom)
 
     const plinthMat = new StandardMaterial(`pm_${member.member_id}`, scene)
     plinthMat.diffuseColor = new Color3(0.07, 0.11, 0.14)
@@ -71,7 +76,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     )
     baseTop.position.y = 0.31
     baseTop.parent = root
-    baseTop.isPickable = true
+    tagMeta(baseTop)
     baseTop.material = plinthMat
 
     // Status ring
@@ -82,7 +87,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     )
     ring.position.y = 0.21
     ring.parent = root
-    ring.isPickable = true
+    tagMeta(ring)
     const ringMat = new StandardMaterial(`prm_${member.member_id}`, scene)
     ringMat.emissiveColor = zoneCol
     ring.material = ringMat
@@ -99,7 +104,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     )
     leftLeg.position.set(-0.12, 0.72, 0)
     leftLeg.parent = root
-    leftLeg.isPickable = true
+    tagMeta(leftLeg)
     leftLeg.material = statueMat
 
     const rightLeg = MeshBuilder.CreateCylinder(
@@ -109,7 +114,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     )
     rightLeg.position.set(0.12, 0.72, 0)
     rightLeg.parent = root
-    rightLeg.isPickable = true
+    tagMeta(rightLeg)
     rightLeg.material = statueMat
 
     const pelvis = MeshBuilder.CreateBox(
@@ -119,7 +124,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     )
     pelvis.position.set(0, 1.06, 0)
     pelvis.parent = root
-    pelvis.isPickable = true
+    tagMeta(pelvis)
     pelvis.material = statueMat
 
     const torso = MeshBuilder.CreateCylinder(
@@ -130,7 +135,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     torso.scaling.z = 0.58
     torso.position.set(0, 1.38, 0)
     torso.parent = root
-    torso.isPickable = true
+    tagMeta(torso)
     torso.material = statueMat
 
     const head = MeshBuilder.CreateSphere(
@@ -140,7 +145,7 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
     )
     head.position.set(0, 1.94, 0)
     head.parent = root
-    head.isPickable = true
+    tagMeta(head)
     head.material = statueMat
 
     // Drop beam under statue
