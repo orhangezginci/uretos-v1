@@ -85,7 +85,9 @@ export default function App() {
   const [joined, setJoined] = useState(null) // { draftId, memberId } of the draft saved last
   const joinedRef = useRef(null)
   const [status, setStatus] = useState("Lädt…")
-  const [error, setError] = useState(null)
+  const [loadError, setLoadError] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const reloadRef = useRef(null)
   const [searchQuery, setSearchQuery] = useState("")
   const [activeQuickFilter, setActiveQuickFilter] = useState("all")
   const [layoutMode, setLayoutMode] = useState("ring")
@@ -133,20 +135,25 @@ export default function App() {
     async function loadMembers() {
       const thisLoad = ++latestLoad
       eventsWhileLoading = []
+      setLoading(true)
       try {
         setStatus("Verbinde…")
         const list = await fetchCrewMembers()
         if (!cancelled && thisLoad === latestLoad) {
           setMembers(eventsWhileLoading.reduce(applyCrewEvent, list))
+          setLoadError(null)
           setStatus(`${list.length} Mitglieder geladen`)
         }
       } catch (err) {
-        if (!cancelled) {
-          setError(err.message)
+        if (!cancelled && thisLoad === latestLoad) {
+          setLoadError(err.message)
           setStatus("Fehler beim Laden")
         }
       } finally {
-        if (thisLoad === latestLoad) eventsWhileLoading = null
+        if (!cancelled && thisLoad === latestLoad) {
+          eventsWhileLoading = null
+          setLoading(false)
+        }
       }
     }
 
@@ -159,8 +166,13 @@ export default function App() {
       }
     }
 
-    loadMembers()
-    loadRoles()
+    // Also runs on every reconnect and on "Try again"
+    const loadAll = () => {
+      loadMembers()
+      loadRoles() // answered from the cache once loaded
+    }
+    reloadRef.current = loadAll
+    loadAll()
 
     stream = subscribeCrewEvents(
       (payload) => {
@@ -184,7 +196,7 @@ export default function App() {
       (s) => {
         if (!cancelled) setStatus(s)
       },
-      loadMembers,
+      loadAll,
     )
 
     return () => {
@@ -525,8 +537,31 @@ export default function App() {
         </div>
       </div>
 
+      {/* The crew list could not be loaded, or not be refreshed */}
+      {loadError && (
+        <div
+          className="error-banner"
+          role="alert"
+          style={{ display: "flex", alignItems: "center", gap: 12, pointerEvents: "auto", background: "rgba(38, 14, 16, 0.95)" }}
+        >
+          <span>
+            {members.length ? "Crew list may be out of date" : "Crew list could not be loaded"}: {loadError}
+          </span>
+          <button
+            className="fc-zone-btn"
+            style={{ borderColor: "#F85149", color: "#F85149", whiteSpace: "nowrap" }}
+            disabled={loading}
+            onClick={() => reloadRef.current()}
+          >
+            {loading ? "Loading…" : "Try again"}
+          </button>
+        </div>
+      )}
+
       {/* Save failed after the card was closed */}
-      {saveError && !m && <div className="error-banner" role="alert">{saveError}</div>}
+      {saveError && !m && (
+        <div className="error-banner" role="alert" style={loadError ? { top: 180 } : undefined}>{saveError}</div>
+      )}
 
       {/* FOCUSED IN-PLACE INSPECTOR CARD */}
       {m && focusedId && (
