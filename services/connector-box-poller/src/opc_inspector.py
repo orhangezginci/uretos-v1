@@ -167,8 +167,6 @@ PLACEHOLDERS = {
     "undefined", "not available", "n.a.", "---",
 }
 
-GENERIC_FALLBACK_NAME = "Generic OPC-UA Machine"
-
 IDENT_FOLDER_NAMES = {
     "identification", "machineidentification", "deviceidentification",
     "info", "machineinfo", "deviceinfo", "identity", "assetidentification",
@@ -240,13 +238,36 @@ class MachineIdentity:
 # Low-level helpers
 # --------------------------------------------------------------------------- #
 
+class InspectionInterrupted(Exception):
+    """The connection failed while reading. What was read so far may be incomplete and must not be used."""
+
+
+# Status codes that say "connection or session gone", not "this node does not exist"
+_CONNECTION_STATUS = {
+    getattr(ua.StatusCodes, name) for name in (
+        "BadTimeout", "BadRequestTimeout", "BadCommunicationError", "BadConnectionClosed", "BadNotConnected",
+        "BadServerNotConnected", "BadServerHalted", "BadShutdown", "BadSessionIdInvalid", "BadSessionClosed",
+        "BadSessionNotActivated", "BadSecureChannelClosed", "BadSecureChannelIdInvalid",
+        "BadTcpServerTooBusy", "BadTooManySessions", "BadOutOfMemory", "BadResourceUnavailable",
+    ) if hasattr(ua.StatusCodes, name)
+}
+
+
+def _raise_if_interrupted(exc: Exception) -> None:
+    """A clear answer from the server (e.g. unknown node) is fine, everything else means the read was cut off."""
+    if isinstance(exc, ua.UaStatusCodeError) and exc.code not in _CONNECTION_STATUS:
+        return
+    raise InspectionInterrupted(f"{type(exc).__name__}: {exc}") from exc
+
+
 class _Ctx:
     def __init__(self, client: Client):
         self.client = client
         self.objects = client.get_objects_node()
         try:
             self.ns_array = client.get_namespace_array()
-        except Exception:
+        except Exception as exc:
+            _raise_if_interrupted(exc)
             self.ns_array = []
         self.server = {}
         self._top = None
@@ -269,6 +290,7 @@ def kids(client, node):
     try:
         descs = node.get_children_descriptions()
     except Exception as exc:
+        _raise_if_interrupted(exc)
         log.debug("browse failed: %s", exc)
         return []
     return [
@@ -279,7 +301,8 @@ def kids(client, node):
 def read_text(node) -> Optional[str]:
     try:
         v = node.get_value()
-    except Exception:
+    except Exception as exc:
+        _raise_if_interrupted(exc)
         return None
     if isinstance(v, ua.LocalizedText):
         v = v.Text
@@ -467,7 +490,8 @@ def _stage3_generic(ctx: _Ctx, ident: MachineIdentity, max_depth=4, max_nodes=40
 # --------------------------------------------------------------------------- #
 
 def inspect_machines(host: str, port: int, max_machines: int = 5, timeout: float = 3.0) -> list[MachineIdentity]:
-    """Returns a list of MachineIdentities (up to max_machines licensed slots) found on the server."""
+    """Returns the machines found on the server (up to max_machines), every one with its real name.
+    Empty if the server is not reachable or the connection failed while reading."""
     client = Client(f"opc.tcp://{host}:{port}", timeout=timeout)
     try:
         client.connect()
@@ -482,6 +506,8 @@ def inspect_machines(host: str, port: int, max_machines: int = 5, timeout: float
         # Stage 1: Official standards
         try:
             _stage1_standard(ctx, identities, max_machines=max_machines)
+        except InspectionInterrupted:
+            raise
         except Exception:
             log.exception("Stage 1 failed")
 
@@ -489,6 +515,8 @@ def inspect_machines(host: str, port: int, max_machines: int = 5, timeout: float
         if not identities:
             try:
                 _stage2_vendor(ctx, identities, max_machines=max_machines)
+            except InspectionInterrupted:
+                raise
             except Exception:
                 log.exception("Stage 2 failed")
 
@@ -499,6 +527,8 @@ def inspect_machines(host: str, port: int, max_machines: int = 5, timeout: float
                 _stage3_generic(ctx, ident)
                 if ident.name or ident.manufacturer:
                     identities.append(ident)
+            except InspectionInterrupted:
+                raise
             except Exception:
                 log.exception("Stage 3 failed")
 
@@ -515,16 +545,14 @@ def inspect_machines(host: str, port: int, max_machines: int = 5, timeout: float
                         ident.set("machine_type", mtype, "fallback:name-hint")
                         break
 
-            if not ident.name:
-                ident.set("name", GENERIC_FALLBACK_NAME, "fallback:default")
-
-        # Absolute fallback if completely empty
-        if not identities:
-            fallback = MachineIdentity(name=GENERIC_FALLBACK_NAME)
-            fallback.sources["name"] = "fallback:default"
-            identities.append(fallback)
-
-        return identities
+        # The name is the machine's identity. A placeholder would register the same machine a second time.
+        named = [ident for ident in identities if ident.name]
+        if not named or len(named) < len(identities):
+            log.warning("No machine name found on %s:%d, not registered (next scan tries again)", host, port)
+        return named
+    except InspectionInterrupted as exc:
+        log.warning("Inspection of %s:%d interrupted, result discarded (next scan tries again): %s", host, port, exc)
+        return []
     finally:
         try:
             client.disconnect()

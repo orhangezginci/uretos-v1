@@ -151,7 +151,7 @@ def stop_excess_workers(active_workers: dict[str, subprocess.Popen], allowed_ids
 
 
 def machine_id_of(m) -> str:
-    return m.name or m.uid or "UnknownMachine"
+    return m.name  # inspect_machines liefert nur Maschinen mit echtem Namen
 
 
 def discover_all(endpoints: list[tuple[str, int]]) -> tuple[dict, dict[str, str]]:
