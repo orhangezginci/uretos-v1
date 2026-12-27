@@ -203,6 +203,12 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     setCameraForMode(layoutMode)
 
+    // Dispose old statues from a previous scene so they aren't reused on disposed meshes
+    statuesRef.current.forEach((obj) => {
+      obj.root.dispose()
+    })
+    statuesRef.current.clear()
+
     // Lighting
     const hemi = new HemisphericLight("hemi", new Vector3(0, 1, 0), scene)
     hemi.intensity = 0.72
