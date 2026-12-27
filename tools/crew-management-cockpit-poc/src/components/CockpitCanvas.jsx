@@ -381,6 +381,15 @@ export default function CockpitCanvas({ crew = [], focusedId = null, layoutMode 
 
     // Layout all statues
     const layoutCrew = () => {
+      // Remove statues of deleted members (materials and label texture belong to one statue only)
+      const currentIds = new Set(crewRef.current.map((m) => m.member_id))
+      statuesRef.current.forEach((obj, id) => {
+        if (currentIds.has(id)) return
+        stopWobble(id)
+        obj.root.dispose(false, true)
+        statuesRef.current.delete(id)
+      })
+
       const counts = { available: 0, station: 0, training: 0 }
       const colsUnified = 6
       const spacingX = 2.65

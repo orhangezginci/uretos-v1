@@ -3,6 +3,7 @@ import {
   fetchCrewMembers,
   createCrewMember,
   updateCrewMember,
+  deleteCrewMember,
   fetchRoleLov,
   subscribeCrewEvents,
 } from "./services/crewApi"
@@ -26,6 +27,15 @@ export default function App() {
   const [roleIdByName, setRoleIdByName] = useState({})
   const [hudPos, setHudPos] = useState({ x: 0, y: 0, visible: false })
   const [hudVisible, setHudVisible] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState(null)
+
+  // Never carry a half-confirmed delete over to another person's card
+  useEffect(() => {
+    setConfirmDelete(false)
+    setDeleteError(null)
+  }, [focusedId])
 
   // Smooth HUD entrance: hide one frame, then fade/slide in
   useEffect(() => {
@@ -122,6 +132,21 @@ export default function App() {
       setStatus(`Erstellt: ${member.name}`)
     } catch (err) {
       setError(err.message)
+    }
+  }
+
+  async function handleDelete(member) {
+    setDeleting(true)
+    setDeleteError(null)
+    try {
+      await deleteCrewMember(member.member_id)
+      setMembers((prev) => prev.filter((x) => x.member_id !== member.member_id))
+      setFocusedId((id) => (id === member.member_id ? null : id))
+      setStatus(`Gelöscht: ${member.name}`)
+    } catch (err) {
+      setDeleteError(err.message)
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -434,6 +459,47 @@ export default function App() {
           <div className="fc-footer">
             <span className="fc-draft-hint">Auto-persisted live</span>
             <span className="fc-saved-badge">No Save Button</span>
+          </div>
+
+          {/* Delete with confirmation */}
+          <div className="fc-section">
+            {confirmDelete ? (
+              <>
+                <span style={{ fontSize: 12, color: "#E6EFF4", overflowWrap: "anywhere" }}>Delete {m.name}?</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="fc-zone-btn"
+                    style={{ flex: 1, borderColor: "#F85149", color: "#F85149" }}
+                    disabled={deleting}
+                    onClick={() => handleDelete(m)}
+                  >
+                    {deleting ? "Deleting…" : "Delete"}
+                  </button>
+                  <button
+                    className="fc-zone-btn"
+                    style={{ flex: 1 }}
+                    disabled={deleting}
+                    onClick={() => {
+                      setConfirmDelete(false)
+                      setDeleteError(null)
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </>
+            ) : (
+              <button
+                className="fc-zone-btn"
+                style={{ borderColor: "rgba(248, 81, 73, 0.4)", color: "#F85149" }}
+                onClick={() => setConfirmDelete(true)}
+              >
+                Delete member
+              </button>
+            )}
+            {deleteError && (
+              <span role="alert" style={{ fontSize: 11, color: "#F85149" }}>Delete failed: {deleteError}</span>
+            )}
           </div>
         </aside>
       )}
