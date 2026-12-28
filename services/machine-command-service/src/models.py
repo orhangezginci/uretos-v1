@@ -18,6 +18,7 @@ class MachineModel(Base):
     tenant_id = Column(String(255), nullable=False)
     name = Column(String(255))
     endpoint_url = Column(Text)
+    identity_key = Column(Text)  # manufacturer + serial number, recognises a renamed machine; not unique on purpose
     metadata_json = Column(JSON, name="metadata")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

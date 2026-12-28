@@ -108,7 +108,28 @@ check("a machine that is offline stays owned", ids(owned), [("M-1", "A new"), ("
 check("same serial number twice: both by name", sorted(scan(machine("X", "S9"), machine("Y", "S9"))), ["name:X", "name:Y"])
 check("same serial number, other manufacturer: different", len(scan(machine("X", "S9"), machine("Y", "S9", "Hermle"))), 2)
 
+duplicates = scan(machine("X", "S9"), machine("Y", "S9"), machine("Z", "S8"))
+check("the server is told about shared serial numbers", [m.to_dict()["serial_unique"] for m in duplicates.values()], [False, False, True])
+
+swap, swap_workers = {}, {}
+p, q = machine("P", "S5"), machine("Q", "S6", port=4841)
+box.claim_new_machines(swap, scan(p, q), 5, {}, 0)
+old_id = swap["serial:dmg|s5"].machine_id
+box.run_workers(swap_workers, list(swap.values()))
+box.sync_owned_machines(swap, scan(q))
+check("no answer from the endpoint: machine stays owned", "serial:dmg|s5" in swap, True)
+replacement = machine("P", "S55")
+box.sync_owned_machines(swap, scan(replacement, q))
+box.run_workers(swap_workers, list(swap.values()))
+check("replaced machine: released, its worker stops", (sorted(swap), old_id in swap_workers), (["serial:dmg|s6"], False))
+box.claim_new_machines(swap, scan(replacement, q), 5, {}, 0)
+check("the replacement gets its own ID", swap["serial:dmg|s55"].machine_id != old_id, True)
+
 before = ids(owned)
+gateway.answer = lambda ms: (400, {"error_code": "machine_ambiguous"})
+later = {}
+box.claim_new_machines(owned, scan(renamed, b, machine("C")), 5, later, 7)
+check("ambiguous machine: not claimed, tried again later", (ids(owned), later), (before, {"name:C": 7}))
 for label, answer in {
     "reply without IDs": lambda ms: (200, {"machines": []}),
     "reply without JSON": lambda ms: (200, None),

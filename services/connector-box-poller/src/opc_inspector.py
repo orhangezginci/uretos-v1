@@ -182,6 +182,7 @@ class MachineIdentity:
     manufacturer: Optional[str] = None
     model: Optional[str] = None
     serial: Optional[str] = None
+    serial_unique: bool = True      # False: mehrere Maschinen im Netz melden dieselbe Seriennummer
     machine_type: Optional[str] = None
     software_version: Optional[str] = None
     status: str = "ok"              # Initialer Status ('ok', 'warning', 'error')
@@ -227,6 +228,7 @@ class MachineIdentity:
             "manufacturer": self.manufacturer,
             "model": self.model,
             "serial": self.serial,
+            "serial_unique": self.serial_unique,
             "machine_type": self.machine_type,
             "software_version": self.software_version,
             "status": self.status,

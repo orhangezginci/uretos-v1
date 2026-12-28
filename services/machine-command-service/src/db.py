@@ -31,13 +31,15 @@ import logging
 import os
 import time
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from models import MachineModel
-from registration_rules import RegistrationRejected, check_registration, resolve_identities
+from registration_rules import (
+    KnownMachine, RegistrationRejected, check_registration, identity_key, resolve_identities,
+)
 
 log = logging.getLogger("machine-command-service.db")
 
@@ -78,6 +80,7 @@ def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:
     for attempt in range(1, SCHEMA_RETRY_ATTEMPTS + 1):
         try:
             MachineModel.__table__.create(bind=engine, checkfirst=True)
+            _ensure_identity_key_column(engine)
             _ensure_unique_identity(engine, tenant_id)
             return
         except OperationalError:
@@ -88,6 +91,13 @@ def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:
                 tenant_id, attempt, SCHEMA_RETRY_ATTEMPTS,
             )
             time.sleep(SCHEMA_RETRY_DELAY_SECONDS)
+
+
+def _ensure_identity_key_column(engine: Engine) -> None:
+    """Retrofits tenants created before the column existed. The values follow with the next scan of the box."""
+    if "identity_key" not in {c["name"] for c in inspect(engine).get_columns("machines")}:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE machines ADD COLUMN IF NOT EXISTS identity_key TEXT"))
 
 
 def _ensure_unique_identity(engine: Engine, tenant_id: str) -> None:
@@ -155,28 +165,34 @@ def _persist_machines(engine: Engine, box_id: str, tenant_id: str, machines: lis
         if engine.dialect.name == "postgresql":
             db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _REGISTRATION_LOCK_KEY})
 
-        entries = resolve_identities(machines)
-        for machine_id, _, stable in entries:
-            if not stable:
-                log.warning("Machine '%s' has no machine_id/node_id - its name is used as identity (not stable)", machine_id)
-        ids = [machine_id for machine_id, _, _ in entries]
+        known = [KnownMachine(*row) for row in db.query(
+            MachineModel.machine_id, MachineModel.name, MachineModel.identity_key)]
+        entries = resolve_identities(machines, known)
+        ids = [machine_id for machine_id, _ in entries]
 
         taken = {r[0] for r in db.query(MachineModel.machine_id).filter(
             MachineModel.machine_id.in_(ids), MachineModel.box_id != box_id)}
         owned = {r[0] for r in db.query(MachineModel.machine_id).filter(MachineModel.box_id == box_id)}
         check_registration(ids, taken, owned, MAX_MACHINES_PER_BOX)
 
-        for machine_id, m, _ in entries:
+        for machine_id, m in entries:
+            m = {**m, "machine_id": machine_id}  # the box only suggests its name as ID
+            key = identity_key(m)
             name = m.get("name", "Unknown Machine")
             endpoint_url = m.get("endpoint_url", "")
 
             existing = db.query(MachineModel).filter_by(machine_id=machine_id, box_id=box_id).first()
 
             if existing:
+                if existing.name != name:
+                    log.info("Machine %s renamed from '%s' to '%s'", machine_id, existing.name, name)
                 existing.name = name
+                existing.identity_key = key or existing.identity_key
                 existing.endpoint_url = endpoint_url
                 existing.metadata_json = m
             else:
+                if key is None:
+                    log.warning("Machine '%s' has no serial number - it is recognised by its name only", name)
                 db.add(
                     MachineModel(
                         machine_id=machine_id,
@@ -184,6 +200,7 @@ def _persist_machines(engine: Engine, box_id: str, tenant_id: str, machines: lis
                         tenant_id=tenant_id,
                         name=name,
                         endpoint_url=endpoint_url,
+                        identity_key=key,
                         metadata_json=m,
                     )
                 )
@@ -199,7 +216,7 @@ def register_machines_for_box(
     hardware_id: str, machines: list[dict]
 ) -> tuple[list[dict], str | None, str | None, str | None]:
     """-> (persisted, error_reason, tenant_id, error_code). error_code is machine readable, e.g. machine_taken,
-    box_limit_reached, invalid_machine, box_not_found, tenant_not_found, tenant_db_unreachable, internal_error."""
+    box_limit_reached, invalid_machine, machine_ambiguous, box_not_found, tenant_not_found, tenant_db_unreachable, internal_error."""
     tenant_id: str | None = None
     try:
         with _system_engine.connect() as conn:

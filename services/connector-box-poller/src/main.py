@@ -176,6 +176,7 @@ def machines_by_key(machines: list) -> dict:
         key = serial_key(m)
         if key and uses[key] > 1:
             log.warning("Seriennummer %s ist mehrfach vergeben, Maschine %s wird am Namen erkannt.", m.serial, m.name)
+            m.serial_unique = False  # auch der Server darf sie nicht zusammenlegen
             key = None
         result[key or f"name:{m.name}"] = m
     return result
@@ -204,6 +205,7 @@ def register_machines(machines: list) -> tuple[str, str, list[str]]:
       200                      -> ok     (Maschine gehört dieser Box)
       409 machine_taken        -> taken  (gehört bereits einer anderen Box)
       409 box_limit_reached    -> limit  (Lizenz-/Hardwarelimit dieser Box erreicht)
+      machine_ambiguous        -> taken  (Name mehrfach vorhanden, ohne Seriennummer nicht zuzuordnen)
       sonst                    -> error
     """
     try:
@@ -223,12 +225,12 @@ def register_machines(machines: list) -> tuple[str, str, list[str]]:
         if len(ids) != len(machines) or not all(ids):
             return "error", "Antwort des Gateways ohne passende Maschinen-IDs", []
         return "ok", "", ids
-    if resp.status_code == 409:
+    if resp.status_code in (400, 409):
         try:
             code = resp.json().get("error_code")
         except ValueError:
             code = None
-        if code == "machine_taken":
+        if code in ("machine_taken", "machine_ambiguous"):
             return "taken", resp.text, []
         if code == "box_limit_reached":
             return "limit", resp.text, []
@@ -275,9 +277,21 @@ def follow_changed_keys(owned: dict[str, OwnedMachine], discovered: dict) -> Non
             owned[same_name[0]] = owned.pop(key)
 
 
+def release_replaced_machines(owned: dict[str, OwnedMachine], discovered: dict) -> None:
+    """
+    Meldet sich an einem Endpoint nur noch eine andere Maschine, ist die alte dort nicht mehr. Ihr Telemetrie-Poller
+    muss enden, sonst liefen die Werte der neuen unter der alten ID. Antwortet der Endpoint gar nicht, bleibt sie.
+    """
+    answering = {m.endpoint_url for m in discovered.values()}
+    for key in [k for k, o in owned.items() if k not in discovered and o.endpoint_url in answering]:
+        gone = owned.pop(key)
+        log.warning("Maschine %s (ID %s) ist an %s nicht mehr vorhanden.", gone.name, gone.machine_id, gone.endpoint_url)
+
+
 def sync_owned_machines(owned: dict[str, OwnedMachine], discovered: dict) -> None:
     """Meldet die bereits gehaltenen Maschinen erneut (Heartbeat/Update) und gibt verlorene frei."""
     follow_changed_keys(owned, discovered)
+    release_replaced_machines(owned, discovered)
     visible = [k for k in sorted(owned) if k in discovered]
     if not visible:
         return
@@ -290,11 +304,11 @@ def sync_owned_machines(owned: dict[str, OwnedMachine], discovered: dict) -> Non
         # Batch abgelehnt: einzeln prüfen und Maschinen, die inzwischen anderen gehören, verwerfen
         for key in visible:
             m = discovered[key]
-            single, _, ids = register_machines([m])
+            single, detail, ids = register_machines([m])
             if single == "ok":
                 remember(owned, key, ids[0], m)
             elif single == "taken":
-                log.warning("Maschine %s gehört inzwischen einer anderen Box.", m.name)
+                log.warning("Maschine %s gehört nicht mehr dieser Box: %s", m.name, detail)
                 owned.pop(key, None)
     else:
         log.warning("Synchronisation der eigenen Maschinen fehlgeschlagen: %s", detail)
