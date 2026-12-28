@@ -42,6 +42,8 @@ STATUS_QUERY = "uretos.timescale.query.history"
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway-api:8080").rstrip("/")
 MAX_MACHINES_PER_BOX = int(os.environ.get("MAX_MACHINES_PER_BOX", "5"))
 BOX_ONLINE_SECONDS = int(os.environ.get("BOX_ONLINE_SECONDS", "150"))
+# So lange ohne Telemetrie gilt eine Maschine als offline. Gesendet wird etwa alle 6 s, mit Lücken bis gut 30 s.
+MACHINE_OFFLINE_SECONDS = float(os.environ.get("MACHINE_OFFLINE_SECONDS", "90"))
 
 TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,62}$")
 MACHINE_STATUSES = ("ok", "warning", "error")
@@ -67,6 +69,10 @@ class StatusCache:
             entry = self._data.get((tenant_id, machine_id))
             return dict(entry) if entry else None
 
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
 
 class TelemetryCache:
     """In-Memory Cache für die neuesten Telemetriedaten pro Maschine (z. B. Temperatur)."""
@@ -88,8 +94,16 @@ class TelemetryCache:
             return dict(entry) if entry else None
 
 
+class EventFeed:
+    """Seit wann die BFF ohne Unterbrechung Events empfängt (None = keine Verbindung zu RabbitMQ)."""
+
+    def __init__(self) -> None:
+        self.connected_since: datetime | None = None
+
+
 status_cache = StatusCache()
 telemetry_cache = TelemetryCache()
+event_feed = EventFeed()
 
 # Thread-safe Liste für aktive SSE-Client-Warteschlangen
 client_queues: list[tuple[str, asyncio.Queue]] = []
@@ -174,6 +188,9 @@ def _consume_events(stop: threading.Event) -> None:
             # Höre auf Maschinen-Events und Crew-Events
             channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key="uretos.machine.event.#")
             channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key="uretos.crew.event.#")
+            # Statuswechsel während der Unterbrechung sind verloren: dann gilt der Status aus der Telemetrie
+            status_cache.clear()
+            event_feed.connected_since = datetime.now(timezone.utc)
             log.info("BFF Event-Consumer mit RabbitMQ verbunden (uretos.machine.event.#, uretos.crew.event.#)")
 
             for method, _props, body in channel.consume(queue, auto_ack=True, inactivity_timeout=1):
@@ -194,6 +211,7 @@ def _consume_events(stop: threading.Event) -> None:
                     log.exception("Fehler beim Verarbeiten des Events in der BFF")
             connection.close()
         except Exception as exc:
+            event_feed.connected_since = None
             log.warning("BFF Event-Consumer Verbindung verloren (%s) - Reconnect in 5s", exc)
             stop.wait(5)
 
@@ -378,6 +396,28 @@ def _resolve_box_online(box: dict, st: dict, assigned_machines: list[dict]) -> t
     return False, None, None
 
 
+def machine_online(last_seen_at: str | None, feed_since: datetime | None, now: datetime) -> bool | None:
+    """
+    True, solange Telemetrie kommt, False nach MACHINE_OFFLINE_SECONDS ohne. None = nicht zu beurteilen: ohne
+    Verbindung zu RabbitMQ, oder kurz nach dem Verbinden, fehlt die Telemetrie nicht wegen der Maschine.
+    """
+    if last_seen_at and (now - datetime.fromisoformat(last_seen_at)).total_seconds() < MACHINE_OFFLINE_SECONDS:
+        return True
+    if feed_since is None or (now - feed_since).total_seconds() < MACHINE_OFFLINE_SECONDS:
+        return None
+    return False
+
+
+def last_reported_status(cached_status: dict | None, telemetry: dict | None) -> dict:
+    """Letzter Status der Maschine. Statuswechsel fehlen nach einem Neustart, dann hilft die Telemetrie; sonst None."""
+    if cached_status:
+        return {"status": cached_status["status"], "error_code": cached_status["error_code"], "status_at": cached_status["at"]}
+    status = (telemetry or {}).get("status")
+    if status not in MACHINE_STATUSES:
+        return {"status": None, "error_code": None, "status_at": None}
+    return {"status": status, "error_code": telemetry.get("error_code"), "status_at": None}
+
+
 def build_overview(
     tenant_id: str,
     boxes: list,
@@ -385,7 +425,9 @@ def build_overview(
     box_status: dict | None,
     cache: StatusCache,
     tel_cache: TelemetryCache,
+    feed: EventFeed,
 ) -> dict:
+    now = datetime.now(timezone.utc)
     boxes = [b for b in (boxes or []) if isinstance(b, dict)]
     normalized = [normalize_machine(m) for m in (machines or []) if isinstance(m, dict)]
 
@@ -424,10 +466,10 @@ def build_overview(
         cached_status = cache.get(tenant_id, m["machine_id"]) if m["machine_id"] else None
         cached_telemetry = tel_cache.get(tenant_id, m["machine_id"]) if m["machine_id"] else None
 
-        m["status"] = cached_status["status"] if cached_status else "ok"
-        m["error_code"] = cached_status["error_code"] if cached_status else None
-        m["status_at"] = cached_status["at"] if cached_status else None
         m["telemetry"] = cached_telemetry["telemetry"] if cached_telemetry else None
+        m.update(last_reported_status(cached_status, m["telemetry"]))
+        m["last_seen_at"] = cached_telemetry["updated_at"] if cached_telemetry else None
+        m["online"] = machine_online(m["last_seen_at"], feed.connected_since, now)
 
         target = by_key.get(str(box_key)) if box_key else None
         (target["machines"] if target else unassigned).append(m)
@@ -493,7 +535,7 @@ async def shopfloor_overview(tenant_id: str):
     except GatewayError as exc:
         log.warning("Overview für '%s' fehlgeschlagen: %s", tenant_id, exc.detail)
         raise HTTPException(status_code=404 if exc.status == 404 else 502, detail=exc.detail)
-    return build_overview(tenant_id, boxes, machines, box_status, status_cache, telemetry_cache)
+    return build_overview(tenant_id, boxes, machines, box_status, status_cache, telemetry_cache, event_feed)
 
 
 def compute_field_distribution(history: list[dict], field: str) -> dict:
