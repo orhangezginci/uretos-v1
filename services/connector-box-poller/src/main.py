@@ -83,8 +83,9 @@ class OpcUaMdnsListener(ServiceListener):
 
     def get_endpoints(self) -> list[tuple[str, int]]:
         with self._lock:
-            # Deterministische Sortierung für reproduzierbare Auswahl innerhalb des Lizenzlimits
-            return [self._endpoints[k] for k in sorted(self._endpoints.keys())]
+            # Deterministische Sortierung für reproduzierbare Auswahl innerhalb des Lizenzlimits.
+            # Jeder Endpoint nur einmal: nach einer Umbenennung ist der alte Name per mDNS noch eine Weile bekannt.
+            return list(dict.fromkeys(self._endpoints[k] for k in sorted(self._endpoints)))
 
 
 def perform_handshake() -> tuple[bool, int, str, Optional[str]]:
@@ -165,12 +166,13 @@ def machines_by_key(machines: list) -> dict:
     """
     Ordnet jeder Maschine einen Schlüssel zu, an dem die Box sie beim nächsten Scan wiedererkennt:
     Hersteller + Seriennummer, damit eine umbenannte Maschine dieselbe bleibt. Ohne Seriennummer, oder wenn
-    mehrere Maschinen dieselbe melden, zählt der Name. Der Schlüssel gilt nur in der Box, die ID vergibt der Server.
+    verschiedene Maschinen dieselbe melden, zählt der Name. Gleiche Seriennummer und gleicher Name ist eine
+    Maschine, die über zwei Adressen erreichbar ist. Der Schlüssel gilt nur in der Box, die ID vergibt der Server.
     """
     def serial_key(m) -> Optional[str]:
         return f"serial:{m.manufacturer or ''}|{m.serial}".lower() if m.serial else None
 
-    uses = Counter(serial_key(m) for m in machines)
+    uses = Counter(key for key, _name in {(serial_key(m), m.name) for m in machines})
     result: dict = {}
     for m in machines:
         key = serial_key(m)

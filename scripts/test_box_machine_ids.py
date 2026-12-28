@@ -108,6 +108,12 @@ check("a machine that is offline stays owned", ids(owned), [("M-1", "A new"), ("
 check("same serial number twice: both by name", sorted(scan(machine("X", "S9"), machine("Y", "S9"))), ["name:X", "name:Y"])
 check("same serial number, other manufacturer: different", len(scan(machine("X", "S9"), machine("Y", "S9", "Hermle"))), 2)
 
+listener = box.OpcUaMdnsListener()
+listener._endpoints = {"new name": ("h", 4840), "old name": ("h", 4840), "other": ("h", 4841)}
+check("old and new mDNS name of one endpoint: read once", listener.get_endpoints(), [("h", 4840), ("h", 4841)])
+twice = scan(machine("X", "S9"), machine("X", "S9", port=4841))
+check("one machine at two addresses is not a shared serial number", [(k, m.serial_unique) for k, m in twice.items()], [("serial:dmg|s9", True)])
+
 duplicates = scan(machine("X", "S9"), machine("Y", "S9"), machine("Z", "S8"))
 check("the server is told about shared serial numbers", [m.to_dict()["serial_unique"] for m in duplicates.values()], [False, False, True])
 
