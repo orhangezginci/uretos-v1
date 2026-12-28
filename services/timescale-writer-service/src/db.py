@@ -12,7 +12,7 @@ from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from models import MachineStateModel
+from models import MachineStateModel, TelemetryModel
 
 logger = logging.getLogger("timescale-writer.db")
 
@@ -102,9 +102,22 @@ def _get_tenant_engine(tenant_id: str) -> Engine:
 
 
 def insert_machine_state(tenant_id: str, machine_id: str, status: str, error_code: str | None) -> None:
-    """Schreibt Maschinenzustände typsicher über eine SQLAlchemy Session."""
+    """Schreibt Maschinenzustände typsicher über eine SQLAlchemy Session.
+
+    Nur schreiben, wenn sich Status oder error_code zum letzten DB-Eintrag
+    der Maschine geaendert haben. Damit landen keine aufeinanderfolgenden
+    Dubletten (gleicher Status wie zuletzt) in machine_states.
+    """
     engine = _get_tenant_engine(tenant_id)
     with Session(engine) as session:
+        last = (
+            session.query(MachineStateModel)
+            .filter_by(tenant_id=tenant_id, machine_id=machine_id)
+            .order_by(MachineStateModel.time.desc())
+            .first()
+        )
+        if last is not None and last.status == status and last.error_code == error_code:
+            return
         state = MachineStateModel(
             tenant_id=tenant_id,
             machine_id=machine_id,
@@ -112,4 +125,61 @@ def insert_machine_state(tenant_id: str, machine_id: str, status: str, error_cod
             error_code=error_code,
         )
         session.add(state)
+        session.commit()
+
+
+def ensure_telemetry_table(tenant_id: str) -> None:
+    """Erstellt die telemetry-Tabelle und konfiguriert sie als Hypertable (falls noch nicht vorhanden)."""
+    engine = _get_tenant_engine(tenant_id)
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS telemetry (
+                id SERIAL,
+                time TIMESTAMPTZ NOT NULL DEFAULT now(),
+                tenant_id TEXT NOT NULL,
+                machine_id TEXT NOT NULL,
+                temperature REAL,
+                parts_produced BIGINT,
+                spindle_rotating BOOLEAN,
+                operation_hours REAL,
+                power_on_hours REAL,
+                machinery_item_state TEXT,
+                machinery_operation_mode TEXT,
+                PRIMARY KEY (id, time)
+            )
+        """))
+        conn.execute(text("SELECT create_hypertable('telemetry', 'time', if_not_exists => TRUE);"))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS idx_telemetry_latest
+            ON telemetry (tenant_id, machine_id, time DESC);
+        """))
+
+
+def insert_telemetry(
+    tenant_id: str,
+    machine_id: str,
+    temperature: float | None = None,
+    parts_produced: int | None = None,
+    spindle_rotating: bool | None = None,
+    operation_hours: float | None = None,
+    power_on_hours: float | None = None,
+    machinery_item_state: str | None = None,
+    machinery_operation_mode: str | None = None,
+) -> None:
+    """Schreibt Telemetriedaten typsicher über eine SQLAlchemy Session."""
+    engine = _get_tenant_engine(tenant_id)
+    ensure_telemetry_table(tenant_id)
+    with Session(engine) as session:
+        row = TelemetryModel(
+            tenant_id=tenant_id,
+            machine_id=machine_id,
+            temperature=temperature,
+            parts_produced=parts_produced,
+            spindle_rotating=spindle_rotating,
+            operation_hours=operation_hours,
+            power_on_hours=power_on_hours,
+            machinery_item_state=machinery_item_state,
+            machinery_operation_mode=machinery_operation_mode,
+        )
+        session.add(row)
         session.commit()

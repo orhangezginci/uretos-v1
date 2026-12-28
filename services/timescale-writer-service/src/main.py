@@ -12,7 +12,7 @@ import os
 import pika
 
 from cloudevents import loads
-from db import TenantNotFound, insert_machine_state
+from db import TenantNotFound, insert_telemetry, insert_machine_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("timescale-writer-service")
@@ -22,7 +22,8 @@ RABBITMQ_URL = os.environ.get(
 )
 EXCHANGE = "uretos.events"
 QUEUE_NAME = "timescale_writer_queue"
-ROUTING_KEY = "uretos.machine.event.status_changed"
+ROUTING_KEY_STATUS = "uretos.machine.event.status_changed"
+ROUTING_KEY_TELEMETRY = "uretos.machine.event.telemetry_updated"
 
 
 def callback(ch, method, properties, body):
@@ -52,6 +53,53 @@ def callback(ch, method, properties, body):
         ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
 
 
+def callback_telemetry(ch, method, properties, body):
+    try:
+        envelope = loads(body)
+        data = envelope.get("data", {})
+        telemetry_data = data.get("telemetry", {})
+        tenant_id = envelope.get("tenantid") or data.get("tenant_id")
+        machine_id = data.get("machine_id") or envelope.get("subject")
+
+        if not tenant_id or not machine_id:
+            log.error("Invalid telemetry event payload - missing tenant_id or machine_id. Dropping.")
+            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            return
+
+        log.info("Received telemetry event for machine_id=%s tenant_id=%s", machine_id, tenant_id)
+
+        insert_telemetry(
+            tenant_id=tenant_id,
+            machine_id=machine_id,
+            temperature=telemetry_data.get("temperature"),
+            parts_produced=telemetry_data.get("parts_produced"),
+            spindle_rotating=telemetry_data.get("spindle_rotating"),
+            operation_hours=telemetry_data.get("operation_hours"),
+            power_on_hours=telemetry_data.get("power_on_hours"),
+            machinery_item_state=telemetry_data.get("machinery_item_state"),
+            machinery_operation_mode=telemetry_data.get("machinery_operation_mode"),
+        )
+
+        # Status aus Telemetrie in machine_states speichern (Dedup erfolgt in insert_machine_state)
+        tel_status = telemetry_data.get("status")
+        tel_error_code = telemetry_data.get("error_code")
+        if tel_status:
+            insert_machine_state(tenant_id, machine_id, tel_status, tel_error_code)
+            log.info(
+                "Status via Telemetrie für machine_id=%s tenant_id=%s status=%s",
+                machine_id, tenant_id, tel_status,
+            )
+
+        ch.basic_ack(delivery_tag=method.delivery_tag)
+
+    except TenantNotFound as exc:
+        log.error("Tenant not found: %s. Dropping event.", exc)
+        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+    except Exception:
+        log.exception("Error processing machine telemetry event")
+        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+
+
 def main():
     log.info("Starting timescale-writer-service consumer...")
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
@@ -59,12 +107,14 @@ def main():
 
     channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
     channel.queue_declare(queue=QUEUE_NAME, durable=True)
-    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=ROUTING_KEY)
+    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=ROUTING_KEY_STATUS)
+    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=ROUTING_KEY_TELEMETRY)
 
     channel.basic_qos(prefetch_count=1)
     channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback)
+    channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback_telemetry)
 
-    log.info("Waiting for machine events on '%s'...", ROUTING_KEY)
+    log.info("Waiting for machine events on '%s' and '%s'...", ROUTING_KEY_STATUS, ROUTING_KEY_TELEMETRY)
     try:
         channel.start_consuming()
     except KeyboardInterrupt:

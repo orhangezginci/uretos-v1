@@ -7,7 +7,7 @@ import os
 import pika
 
 from cloudevents import build_envelope
-from db import TenantNotFound, get_machine_history
+from db import TenantNotFound, get_machine_history, get_telemetry_history
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("timescale-query-service")
@@ -18,6 +18,7 @@ QUEUE_NAME = "timescale_query_queue"
 SOURCE = "uretos/services/timescale-query-service"
 
 QUERY_HISTORY = "uretos.timescale.query.history"
+QUERY_TELEMETRY = "uretos.timescale.query.telemetry"
 
 
 def run_query(event_type: str, data: dict) -> dict:
@@ -34,6 +35,10 @@ def run_query(event_type: str, data: dict) -> dict:
     try:
         if event_type == QUERY_HISTORY:
             history = get_machine_history(tenant_id, machine_id, limit=limit)
+            return {"history": history}
+
+        if event_type == QUERY_TELEMETRY:
+            history = get_telemetry_history(tenant_id, machine_id, limit=limit)
             return {"history": history}
 
         return {"history": [], "error_code": "unsupported_query", "error": f"Unsupported query '{event_type}'"}
@@ -58,9 +63,10 @@ def callback(ch, method, properties, body):
             ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
             return
 
-        log.info("Received query type=%s tenant_id=%s machine_id=%s", event_type, data.get("tenant_id"), data.get("machine_id"))
+        log.info("Received query type=%s tenant_id=%s machine_id=%s reply_to=%s", event_type, data.get("tenant_id"), data.get("machine_id"), reply_to)
 
         response_data = run_query(event_type, data)
+        log.info("Query result: %s", response_data)
 
         envelope_out = build_envelope(
             event_type=f"{event_type}.result",
@@ -80,6 +86,7 @@ def callback(ch, method, properties, body):
                 correlation_id=correlation_id,
             ),
         )
+        log.info("Published response to %s with correlation_id=%s", reply_to, correlation_id)
 
         ch.basic_ack(delivery_tag=method.delivery_tag)
 
@@ -97,6 +104,7 @@ def main():
     channel.queue_declare(queue=QUEUE_NAME, durable=True)
 
     channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=QUERY_HISTORY)
+    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=QUERY_TELEMETRY)
 
     channel.basic_qos(prefetch_count=1)
     channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback)
