@@ -1,0 +1,20 @@
+# Virtuelle Schicht fuer die Maschinensimulatoren. Eigenes Compose-Projekt, unabhaengig von start.sh:
+#   an:   SHIFT_PROFILE=demo docker compose -f tools/shift-sim/compose.yaml up -d --build
+#   aus:  docker compose -f tools/shift-sim/compose.yaml down
+name: uretos-shift
+services:
+  shift-sim:
+    build: .
+    container_name: uretos-shift-sim
+    environment:
+      - SHIFT_MACHINES=CNC-LATHE-04=http://uretos-machine-lathe-04:8843,CNC-MILL-08=http://uretos-machine-mill-08:8847
+      - SHIFT_PROFILE=${SHIFT_PROFILE:-realistic}
+      - SHIFT_SEED=${SHIFT_SEED:-1}
+      - MANUAL_MINUTES=${MANUAL_MINUTES:-10}
+    networks:
+      - shopfloor
+    restart: unless-stopped
+networks:
+  shopfloor:
+    name: uretos-v1_default
+    external: true
