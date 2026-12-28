@@ -7,10 +7,18 @@ services:
     build: .
     container_name: uretos-shift-sim
     environment:
-      - SHIFT_MACHINES=CNC-LATHE-04=http://uretos-machine-lathe-04:8843,CNC-MILL-08=http://uretos-machine-mill-08:8847
-      - SHIFT_PROFILE=${SHIFT_PROFILE:-realistic}
-      - SHIFT_SEED=${SHIFT_SEED:-1}
-      - MANUAL_MINUTES=${MANUAL_MINUTES:-10}
+      SHIFT_MACHINES: >-
+        CNC-LATHE-01=http://uretos-machine-lathe-01:8840,
+        CNC-LATHE-02=http://uretos-machine-lathe-02:8841,
+        CNC-LATHE-03=http://uretos-machine-lathe-03:8842,
+        CNC-LATHE-04=http://uretos-machine-lathe-04:8843,
+        CNC-LATHE-05=http://uretos-machine-lathe-05:8844,
+        CNC-MILL-06=http://uretos-machine-mill-06:8845,
+        CNC-MILL-07=http://uretos-machine-mill-07:8846,
+        CNC-MILL-08=http://uretos-machine-mill-08:8847
+      SHIFT_PROFILE: ${SHIFT_PROFILE:-realistic}
+      SHIFT_SEED: ${SHIFT_SEED:-1}
+      MANUAL_MINUTES: ${MANUAL_MINUTES:-10}
     networks:
       - shopfloor
     restart: unless-stopped
