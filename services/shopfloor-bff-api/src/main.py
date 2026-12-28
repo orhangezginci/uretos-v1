@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import pika
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sse_starlette.sse import EventSourceResponse
 
@@ -267,7 +267,7 @@ def query_telemetry_rpc(tenant_id: str, machine_id: str, limit: int = 50) -> dic
     return envelope.get("data", {"history": []})
 
 
-def query_status_rpc(tenant_id: str, machine_id: str, limit: int = 100) -> dict:
+def query_status_rpc(tenant_id: str, machine_id: str, limit: int = 100, hours: int | None = None) -> dict:
     """Fragt die Status-Historie vom timescale-query-service via Direct-Reply-To RPC ab."""
     correlation_id = str(uuid.uuid4())
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
@@ -287,7 +287,7 @@ def query_status_rpc(tenant_id: str, machine_id: str, limit: int = 100) -> dict:
         "correlationid": correlation_id,
         "messagetype": "query",
         "tenantid": tenant_id,
-        "data": {"tenant_id": tenant_id, "machine_id": machine_id, "limit": limit},
+        "data": {"tenant_id": tenant_id, "machine_id": machine_id, "limit": limit, "hours": hours},
     }
 
     result_holder = {}
@@ -568,12 +568,17 @@ async def shopfloor_machine_telemetry(machine_id: str, tenant_id: str, limit: in
 
 
 @app.get("/api/v1/shopfloor/machines/{machine_id}/status")
-async def shopfloor_machine_status(machine_id: str, tenant_id: str, limit: int = 100):
-    """Liefert die Status-Historie einer Maschine aus der TimescaleDB."""
+async def shopfloor_machine_status(
+    machine_id: str, tenant_id: str, limit: int = 100, hours: int | None = Query(None, ge=1, le=168)
+):
+    """
+    Liefert die Status-Historie einer Maschine aus der TimescaleDB. Mit `hours` zusätzlich `periods`: lückenlose
+    Zeiträume (from, to, status, error_code) bis jetzt; status 'no_data' = keine Telemetrie.
+    """
     if not TENANT_RE.match(tenant_id):
         raise HTTPException(status_code=400, detail="Ungültige tenant_id")
     try:
-        result = await asyncio.to_thread(query_status_rpc, tenant_id, machine_id, limit)
+        result = await asyncio.to_thread(query_status_rpc, tenant_id, machine_id, limit, hours)
     except Exception as exc:
         log.warning("Status-Abfrage für '%s'/'%s' fehlgeschlagen: %s", tenant_id, machine_id, exc)
         raise HTTPException(status_code=502, detail=str(exc))

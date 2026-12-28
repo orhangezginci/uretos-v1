@@ -7,7 +7,7 @@ import os
 import pika
 
 from cloudevents import build_envelope
-from db import TenantNotFound, get_machine_history, get_telemetry_history
+from db import TenantNotFound, get_machine_history, get_machine_periods, get_telemetry_history
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("timescale-query-service")
@@ -34,8 +34,10 @@ def run_query(event_type: str, data: dict) -> dict:
 
     try:
         if event_type == QUERY_HISTORY:
-            history = get_machine_history(tenant_id, machine_id, limit=limit)
-            return {"history": history}
+            result = {"history": get_machine_history(tenant_id, machine_id, limit=limit)}
+            if data.get("hours"):
+                result["periods"] = get_machine_periods(tenant_id, machine_id, hours=data["hours"])
+            return result
 
         if event_type == QUERY_TELEMETRY:
             history = get_telemetry_history(tenant_id, machine_id, limit=limit)

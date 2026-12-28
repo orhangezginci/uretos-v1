@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.orm import Session
 
 from models import MachineStateModel, TelemetryModel
+from periods import build_periods
 
 log = logging.getLogger("timescale-query-service.db")
 
@@ -15,6 +17,9 @@ SYSTEM_DB_URL = os.environ.get(
     "SYSTEM_DB_URL",
     "postgresql+psycopg://uretos_system:uretos_system_dev_pass@system-postgres:5432/uretos_system",
 )
+
+# Same limit as MACHINE_OFFLINE_SECONDS in shopfloor-bff-api: live view and history should agree
+NO_DATA_SECONDS = float(os.environ.get("NO_DATA_SECONDS", "90"))
 
 _system_engine = create_engine(SYSTEM_DB_URL, pool_pre_ping=True)
 _tenant_engines: dict[str, Engine] = {}
@@ -77,6 +82,44 @@ def get_machine_history(tenant_id: str, machine_id: str, limit: int = 50) -> lis
             }
             for r in rows
         ]
+
+
+def get_machine_periods(tenant_id: str, machine_id: str, hours: float, end: datetime | None = None) -> list[dict]:
+    """Status periods of the last `hours`, including those without telemetry (status 'no_data')."""
+    engine = _get_tenant_engine(tenant_id)
+    end = end or datetime.now(timezone.utc)
+    start = end - timedelta(hours=hours)
+    states, gaps = [], [(start, end)]
+
+    with Session(engine) as db:
+        if inspect(engine).has_table("machine_states"):
+            S = MachineStateModel
+            of_machine = db.query(S.time, S.status, S.error_code).filter(S.machine_id == machine_id)
+            before = of_machine.filter(S.time <= start).order_by(S.time.desc()).first()
+            within = of_machine.filter(S.time > start, S.time < end).order_by(S.time).all()
+            states = [tuple(r) for r in ([before] if before else []) + within]
+
+        if inspect(engine).has_table("telemetry"):
+            # The window's edges count as rows of their own: a gap can begin before the window or still be open
+            gaps = [tuple(r) for r in db.execute(text("""
+                WITH seen AS (
+                    SELECT coalesce(max(time), :start - interval '1 day') AS time FROM telemetry
+                    WHERE tenant_id = :tenant AND machine_id = :machine AND time <= :start
+                    UNION ALL
+                    SELECT time FROM telemetry
+                    WHERE tenant_id = :tenant AND machine_id = :machine AND time > :start AND time < :end
+                    UNION ALL
+                    SELECT :end
+                )
+                SELECT since, time FROM (SELECT time, lag(time) OVER (ORDER BY time) AS since FROM seen) s
+                WHERE time - since > make_interval(secs => :limit)
+                ORDER BY time
+            """), {"tenant": tenant_id, "machine": machine_id, "start": start, "end": end, "limit": NO_DATA_SECONDS})]
+
+    return [
+        {**p, "from": p["from"].isoformat(), "to": p["to"].isoformat()}
+        for p in build_periods(states, gaps, start, end)
+    ]
 
 
 def get_telemetry_history(tenant_id: str, machine_id: str, limit: int = 50) -> list[dict]:
