@@ -573,7 +573,8 @@ async def shopfloor_machine_status(
 ):
     """
     Liefert die Status-Historie einer Maschine aus der TimescaleDB. Mit `hours` zusätzlich `periods`: lückenlose
-    Zeiträume (from, to, status, error_code) bis jetzt; status 'no_data' = keine Telemetrie.
+    Zeiträume (from, to, status, error_code, machinery_item_state, machinery_operation_mode) bis jetzt;
+    status 'no_data' = keine Telemetrie.
     """
     if not TENANT_RE.match(tenant_id):
         raise HTTPException(status_code=400, detail="Ungültige tenant_id")

@@ -39,4 +39,22 @@ check("other error code is a new period", [OK, ERR, (11, "error", "E2")], [], [(
 check("repeated status is one period", [OK, (4, "ok", None)], [], [(0, 24, "ok", None)])
 check("two gaps with a short sign of life", [OK], [(3, 5), (6, 7)],
       [(0, 3, "ok", None), (3, 5, "no_data", None), (5, 6, "ok", None), (6, 7, "no_data", None), (7, 24, "ok", None)])
+
+
+def check_modes(label, states, gaps, modes, expected):
+    global failed
+    result = build_periods([(at(t), s, e) for t, s, e in states], [(at(a), at(b)) for a, b in gaps], at(0), at(24), [(at(t), i, m) for t, i, m in modes])
+    hours = lambda t: (t - DAY) / timedelta(hours=1)
+    actual = [(hours(p["from"]), hours(p["to"]), p["status"], p["machinery_item_state"], p["machinery_operation_mode"]) for p in result]
+    failed += actual != expected
+    print(f"[{'PASS' if actual == expected else 'FAIL'}] {label}" + ("" if actual == expected else f": {actual!r} != {expected!r}"))
+
+
+RUN, SETUP, STOP = ("Executing", "Processing"), ("NotExecuting", "Setup"), ("NotExecuting", "None")
+check_modes("setup and a break split an ok period", [OK], [], [(-1, *RUN), (5, *SETUP), (6, *STOP), (7, *RUN)],
+            [(0, 5, "ok", *RUN), (5, 6, "ok", *SETUP), (6, 7, "ok", *STOP), (7, 24, "ok", *RUN)])
+check_modes("setup that began before the window", [OK], [], [(-1, *SETUP), (2, *RUN)], [(0, 2, "ok", *SETUP), (2, 24, "ok", *RUN)])
+check_modes("state and status change together: no sliver", [OK, ERR], [], [(-1, *RUN), (10, *STOP)], [(0, 10, "ok", *RUN), (10, 24, "error", *STOP)])
+check_modes("no data hides the state too", [OK], [(4, 8)], [(-1, *SETUP), (8, *RUN)], [(0, 4, "ok", *SETUP), (4, 8, "no_data", None, None), (8, 24, "ok", *RUN)])
+check_modes("state known only later", [OK], [], [(3, *RUN)], [(0, 3, "ok", None, None), (3, 24, "ok", *RUN)])
 sys.exit(1 if failed else 0)

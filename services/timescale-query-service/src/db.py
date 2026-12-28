@@ -85,11 +85,12 @@ def get_machine_history(tenant_id: str, machine_id: str, limit: int = 50) -> lis
 
 
 def get_machine_periods(tenant_id: str, machine_id: str, hours: float, end: datetime | None = None) -> list[dict]:
-    """Status periods of the last `hours`, including those without telemetry (status 'no_data')."""
+    """Status periods of the last `hours`, including those without telemetry (status 'no_data').
+    They also change with the machine's item state and operation mode."""
     engine = _get_tenant_engine(tenant_id)
     end = end or datetime.now(timezone.utc)
     start = end - timedelta(hours=hours)
-    states, gaps = [], [(start, end)]
+    states, gaps, modes = [], [(start, end)], []
 
     with Session(engine) as db:
         if inspect(engine).has_table("machine_states"):
@@ -115,10 +116,29 @@ def get_machine_periods(tenant_id: str, machine_id: str, hours: float, end: date
                 WHERE time - since > make_interval(secs => :limit)
                 ORDER BY time
             """), {"tenant": tenant_id, "machine": machine_id, "start": start, "end": end, "limit": NO_DATA_SECONDS})]
+            # Only the changes; rows without a state say nothing about it
+            modes = [tuple(r) for r in db.execute(text("""
+                WITH known AS (
+                    (SELECT time, machinery_item_state AS item, machinery_operation_mode AS mode FROM telemetry
+                     WHERE tenant_id = :tenant AND machine_id = :machine AND time <= :start
+                       AND machinery_item_state IS NOT NULL
+                     ORDER BY time DESC LIMIT 1)
+                    UNION ALL
+                    SELECT time, machinery_item_state, machinery_operation_mode FROM telemetry
+                    WHERE tenant_id = :tenant AND machine_id = :machine AND time > :start AND time < :end
+                      AND machinery_item_state IS NOT NULL
+                )
+                SELECT time, item, mode FROM (
+                    SELECT *, lag(item) OVER w AS last_item, lag(mode) OVER w AS last_mode
+                    FROM known WINDOW w AS (ORDER BY time)
+                ) k
+                WHERE (item, mode) IS DISTINCT FROM (last_item, last_mode)
+                ORDER BY time
+            """), {"tenant": tenant_id, "machine": machine_id, "start": start, "end": end})]
 
     return [
         {**p, "from": p["from"].isoformat(), "to": p["to"].isoformat()}
-        for p in build_periods(states, gaps, start, end)
+        for p in build_periods(states, gaps, start, end, modes)
     ]
 
 
