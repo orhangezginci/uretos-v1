@@ -6,10 +6,18 @@ Prinzip: Der Zustand wird NICHT ueber die uretOS-API gesetzt, sondern direkt am 
 (HTTP-Control-Schnittstelle /opc/state, /opc/set), erreicht per `docker exec` im jeweiligen
 Simulator-Container. Dadurch ist weder eine Container-IP noch ein Port-Mapping auf den Host noetig.
 
-Maschinen werden automatisch gefunden: alle laufenden Container, deren Name mit
+Simulator-Server werden automatisch gefunden: alle laufenden Container, deren Name mit
 SIMCTL_PREFIX beginnt (Default "uretos-machine-") UND die MACHINE_NAME in ihrer Umgebung
 setzen (so werden Dienste wie uretos-machine-command-service ausgeschlossen).
-MACHINE_NAME, PORT und CONTROL_PORT werden aus der Container-Umgebung gelesen.
+MACHINE_NAME, SERVER_NAME, PORT und CONTROL_PORT werden aus der Container-Umgebung gelesen.
+
+Ein Server kann mehrere Maschinen enthalten (MACHINES=n bzw. MACHINE_NAMES im Simulator). Der Zustand aller
+Maschinen eines Servers kommt mit einem Aufruf (GET /opc/machines); aeltere Simulatoren ohne diesen Pfad
+werden als Server mit einer Maschine behandelt (GET /opc/state).
+
+API:  GET  /api/machines                                       alle Maschinen (flach, mit server_name/container)
+      POST /api/servers/<Container>/machines/<Name>/set        eindeutig, auch bei gleichen Namen auf mehreren Servern
+      POST /api/machines/<Name>/set                            nur wenn der Name genau einmal vorkommt (sonst 409)
 
 Nur Python-Standardbibliothek. Start:  python server.py   ->  http://127.0.0.1:8099
 """
@@ -24,7 +32,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 HOST = os.environ.get("SIMCTL_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SIMCTL_PORT", "8099"))
@@ -59,14 +67,14 @@ _discovery_lock = threading.Lock()
 _discovery_cache: tuple[float, list[dict]] | None = None
 
 
-def discover_machines() -> list[dict]:
-    """Findet laufende Simulator-Container und liest Name/Ports aus deren Umgebung."""
+def discover_servers() -> list[dict]:
+    """Findet laufende Simulator-Container (= OPC-Server) und liest Name/Ports aus deren Umgebung."""
     out = run_docker(["ps", "--filter", f"name={CONTAINER_PREFIX}", "--format", "{{.Names}}"])
     names = sorted(n.strip() for n in out.splitlines() if n.strip().startswith(CONTAINER_PREFIX))
     if not names:
         return []
 
-    machines: list[dict] = []
+    servers: list[dict] = []
     for item in json.loads(run_docker(["inspect", *names])):
         container = (item.get("Name") or "").lstrip("/")
         env = dict(e.split("=", 1) for e in (item.get("Config", {}).get("Env") or []) if "=" in e)
@@ -77,28 +85,39 @@ def discover_machines() -> list[dict]:
         try:
             opc_port = int(env.get("PORT", "4840"))
             control_port = int(env.get("CONTROL_PORT", str(opc_port + 4000)))
+            multi = bool(env.get("MACHINE_NAMES")) or int(env.get("MACHINES") or 1) > 1
         except ValueError:
             continue
-        machines.append(
+        servers.append(
             {
                 "container": container,
-                "machine_name": env.get("MACHINE_NAME", container),
+                "server_name": env.get("SERVER_NAME") or env["MACHINE_NAME"],
+                "base_name": env["MACHINE_NAME"],
+                "multi": multi,
                 "opc_port": opc_port,
                 "control_port": control_port,
             }
         )
-    return sorted(machines, key=lambda m: m["machine_name"])
+    return sorted(servers, key=lambda s: (s["server_name"], s["container"]))
 
 
-def get_machines(force: bool = False) -> list[dict]:
+def get_servers(force: bool = False) -> list[dict]:
     global _discovery_cache
     with _discovery_lock:
         now = time.monotonic()
         if not force and _discovery_cache and now - _discovery_cache[0] < DISCOVERY_TTL_SEC:
             return _discovery_cache[1]
-        machines = discover_machines()
-        _discovery_cache = (now, machines)
-        return machines
+        servers = discover_servers()
+        _discovery_cache = (now, servers)
+        return servers
+
+
+def find_server(container: str) -> dict | None:
+    for force in (False, True):  # zweiter Versuch mit frischer Discovery
+        for s in get_servers(force=force):
+            if s["container"] == container:
+                return s
+    return None
 
 
 # ---------------------------------------------------------------- Zugriff auf die Sim-Control-API
@@ -130,46 +149,68 @@ def control_request(machine: dict, method: str, path: str, payload: dict | None 
     return int(wrapper["code"]), (json.loads(wrapper["body"]) if wrapper["body"] else {})
 
 
-def collect_machines() -> list[dict]:
-    """Alle Maschinen inkl. aktuellem Simulator-Zustand (parallel abgefragt)."""
-    machines = get_machines()
-
-    def one(m: dict) -> dict:
-        entry = dict(m, state=None, error=None)
-        try:
-            code, data = control_request(m, "GET", "/opc/state")
+def query_server(server: dict) -> list[dict]:
+    """Zustand aller Maschinen eines Servers: bevorzugt GET /opc/machines (ein Aufruf), sonst (aelterer Simulator) GET /opc/state."""
+    base = {
+        "container": server["container"],
+        "server_name": server["server_name"],
+        "opc_port": server["opc_port"],
+        "control_port": server["control_port"],
+    }
+    error = None
+    try:
+        code, data = control_request(server, "GET", "/opc/machines")
+        if code == 200 and isinstance(data.get("machines"), list):
+            states = data["machines"]
+            return [
+                dict(base, machine_name=s["machine_name"], server_machine_count=len(states), state=s, error=None)
+                for s in states
+            ]
+        if code == 404:  # aelterer Simulator: genau eine Maschine
+            code, data = control_request(server, "GET", "/opc/state")
             if code == 200:
-                entry["state"] = data
-            else:
-                entry["error"] = f"Simulator antwortet mit HTTP {code}"
-        except (DockerError, ValueError, KeyError) as exc:
-            entry["error"] = str(exc)
-        return entry
+                return [dict(base, machine_name=data["machine_name"], server_machine_count=1, state=data, error=None)]
+        error = f"Simulator antwortet mit HTTP {code}"
+    except (DockerError, ValueError, KeyError) as exc:
+        error = str(exc)
+    # Server nicht erreichbar: ein Platzhalter (die Maschinennamen sind dann unbekannt)
+    placeholder = server["server_name"] if server["multi"] else server["base_name"]
+    return [dict(base, machine_name=placeholder, server_machine_count=1, state=None, error=error)]
 
-    if not machines:
+
+def collect_machines() -> list[dict]:
+    """Alle Maschinen aller Server inkl. aktuellem Zustand (Server parallel abgefragt)."""
+    servers = get_servers()
+    if not servers:
         return []
-    with ThreadPoolExecutor(max_workers=min(8, len(machines))) as pool:
-        return list(pool.map(one, machines))
+    with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
+        groups = list(pool.map(query_server, servers))
+    return sorted((e for g in groups for e in g), key=lambda e: (e["server_name"], e["machine_name"]))
 
 
 # ---------------------------------------------------------------- Status setzen
 
-# Nur diese Felder duerfen ueber die Oberflaeche gesetzt werden (Fokus: Status).
-# Erweiterbar, z.B. um "temperature", "machinery_item_state", "machinery_operation_mode".
-ALLOWED_SET_KEYS = ("status", "device_health", "temperature", "resume_auto_temp")
+# Nur diese Felder duerfen ueber die Oberflaeche gesetzt werden.
+ALLOWED_SET_KEYS = ("status", "device_health", "temperature", "resume_auto_temp", "machinery_item_state", "machinery_operation_mode")
 TEMP_MIN_C, TEMP_MAX_C = -50.0, 400.0
 
 
-def find_machine(machine_name: str) -> dict | None:
-    for force in (False, True):  # zweiter Versuch mit frischer Discovery
-        for m in get_machines(force=force):
-            if m["machine_name"] == machine_name:
-                return m
-    return None
+def sim_machine_request(server: dict, name: str, action: str, payload: dict | None = None) -> tuple[int, dict]:
+    """action: 'state' oder 'set'. Neuer Simulator: /opc/machines/<Name>/<action>. Aelterer Simulator (nur eine
+    Maschine): /opc/state bzw. /opc/set, aber nur, wenn der Maschinenname stimmt."""
+    method = "GET" if action == "state" else "POST"
+    code, body = control_request(server, method, f"/opc/machines/{quote(name, safe='')}/{action}", payload)
+    if code == 404 and body.get("error") == "not found":
+        code0, st = control_request(server, "GET", "/opc/state")
+        if code0 != 200 or st.get("machine_name") != name:
+            return 404, {"error": "unknown machine"}
+        return control_request(server, method, f"/opc/{action}", payload)
+    return code, body
 
 
-def set_machine(machine_name: str, payload) -> tuple[int, dict]:
-    """Setzt Werte direkt am Simulator. Wertepruefung macht der Simulator (HTTP 400 wird durchgereicht)."""
+def set_machine(container: str | None, machine_name: str, payload) -> tuple[int, dict]:
+    """Setzt Werte direkt am Simulator. Wertepruefung macht der Simulator (HTTP 400 wird durchgereicht).
+    container=None: Maschine nur ueber den Namen suchen (409, wenn der Name auf mehreren Servern vorkommt)."""
     if not isinstance(payload, dict) or not payload:
         return 400, {"ok": False, "error": "Body muss ein nicht-leeres JSON-Objekt sein", "allowed": list(ALLOWED_SET_KEYS)}
     unknown = sorted(set(payload) - set(ALLOWED_SET_KEYS))
@@ -187,20 +228,34 @@ def set_machine(machine_name: str, payload) -> tuple[int, dict]:
         return 400, {"ok": False, "error": "resume_auto_temp darf nur true sein"}
 
     try:
-        machine = find_machine(machine_name)
+        if container is None:  # Altpfad: eindeutig nur, wenn der Name genau einmal vorkommt
+            matches = [e for e in collect_machines() if e["machine_name"] == machine_name and e["state"]]
+            if len(matches) > 1:
+                return 409, {
+                    "ok": False,
+                    "error": f"Maschinenname '{machine_name}' kommt auf mehreren Servern vor, bitte Server angeben",
+                    "containers": sorted(e["container"] for e in matches),
+                }
+            if not matches:
+                return 404, {"ok": False, "error": f"Unbekannte Maschine: {machine_name}"}
+            container = matches[0]["container"]
+        server = find_server(container)
     except DockerError as exc:
         return 503, {"ok": False, "error": str(exc)}
-    if machine is None:
-        return 404, {"ok": False, "error": f"Unbekannte Maschine: {machine_name}"}
+    if server is None:
+        return 404, {"ok": False, "error": f"Unbekannter Server: {container}"}
 
     try:
-        code, sim = control_request(machine, "POST", "/opc/set", payload)
+        code, sim = sim_machine_request(server, machine_name, "set", payload)
+        if code == 404:
+            return 404, {"ok": False, "error": f"Unbekannte Maschine '{machine_name}' auf Server {container}"}
         if code != 200:
-            return code, {"ok": False, "machine": machine_name, "error": sim.get("error", f"Simulator: HTTP {code}")}
-        _, state = control_request(machine, "GET", "/opc/state")
+            return code, {"ok": False, "machine": machine_name, "container": container,
+                          "error": sim.get("error", f"Simulator: HTTP {code}")}
+        _, state = sim_machine_request(server, machine_name, "state")
     except (DockerError, ValueError, KeyError) as exc:
-        return 502, {"ok": False, "machine": machine_name, "error": str(exc)}
-    return 200, {"ok": True, "machine": machine_name, "updated": sim.get("updated", {}), "state": state}
+        return 502, {"ok": False, "machine": machine_name, "container": container, "error": str(exc)}
+    return 200, {"ok": True, "machine": machine_name, "container": container, "updated": sim.get("updated", {}), "state": state}
 
 
 # ---------------------------------------------------------------- HTTP-Server
@@ -240,7 +295,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parts = [unquote(p) for p in urlparse(self.path).path.strip("/").split("/")]
-        if not (len(parts) == 4 and parts[0] == "api" and parts[1] == "machines" and parts[3] == "set"):
+        if len(parts) == 6 and parts[:2] == ["api", "servers"] and parts[3] == "machines" and parts[5] == "set":
+            container, name = parts[2], parts[4]
+        elif len(parts) == 4 and parts[:2] == ["api", "machines"] and parts[3] == "set":
+            container, name = None, parts[2]
+        else:
             self._json(404, {"ok": False, "error": "not found"})
             return
 
@@ -254,7 +313,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": f"Ungueltiges JSON: {exc}"})
             return
 
-        code, body = set_machine(parts[2], payload)
+        code, body = set_machine(container, name, payload)
         self._json(code, body)
 
     def log_message(self, fmt: str, *args) -> None:

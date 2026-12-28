@@ -32,7 +32,17 @@
   #banner { display: none; margin-bottom: 16px; padding: 10px 14px; border: 1px solid var(--error); border-radius: 8px; background: rgba(248,81,73,.1); color: #ffb4ae; }
   #empty { display: none; color: var(--muted); padding: 24px 0; }
 
-  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+
+  #groups > .grid { margin-bottom: 22px; }
+  .server { margin: 0 0 22px; }
+  .server-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  .server-head .sname { font-weight: 650; font-size: 15px; letter-spacing: .02em; }
+  .server-head .smeta { font-size: 12px; color: var(--muted); }
+  .server-head .sprob { margin-left: auto; font-size: 12px; font-weight: 600; }
+  .server-head .sprob.warning { color: var(--warning); }
+  .server-head .sprob.error { color: var(--error); }
+  .server-head .sprob.unknown { color: var(--muted); }
 
   .card { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--unknown); border-radius: 10px; padding: 14px 16px 12px; transition: border-color .2s, box-shadow .2s; }
   .card.ok { border-left-color: var(--ok); }
@@ -67,6 +77,10 @@
   .detail span { flex: none; }
   .detail select { flex: 1; min-width: 0; padding: 5px 6px; font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; }
   .detail select:disabled { opacity: .45; }
+  .item-row, .op-row { margin-top: 8px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  .item-row span, .op-row span { flex: none; min-width: 64px; }
+  .item-row select, .op-row select { flex: 1; min-width: 0; padding: 5px 6px; font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; }
+  .item-row select:disabled, .op-row select:disabled { opacity: .45; cursor: not-allowed; }
 
   .temp-row { margin-top: 8px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
   .temp-row span { flex: none; min-width: 44px; }
@@ -89,7 +103,7 @@
 
   <div id="summary"></div>
   <div id="banner"></div>
-  <div id="grid"></div>
+  <div id="groups"></div>
   <div id="empty">Keine Simulator-Container gefunden. Laufen die Maschinen (docker compose up)?</div>
 </main>
 
@@ -103,6 +117,8 @@ const STATUS_BUTTONS = [
   { status: "error", label: "Fehler" },
 ];
 const HEALTH_VALUES = ["NORMAL", "CHECK_FUNCTION", "OFF_SPEC", "MAINTENANCE_REQUIRED", "FAILURE"];
+const ITEM_STATE_VALUES = ["Executing", "NotExecuting", "OutOfService"];
+const OP_MODE_VALUES = ["Processing", "Setup", "None"];
 
 // Weitere Attribute einer Karte: hier einfach eine Zeile ergaenzen (Label + Formatter auf dem Simulator-Zustand).
 const ATTRIBUTES = [
@@ -123,13 +139,17 @@ const el = (tag, cls, text) => {
   return e;
 };
 
-const cards = new Map();     // machine_name -> { root, refs, data, busy, msgTimer }
-const lastWriteAt = new Map(); // machine_name -> performance.now() des letzten erfolgreichen Setzens
-let namesSignature = "";
+// Eine Maschine wird ueber Server (Container) UND Name identifiziert: gleiche Namen auf zwei Servern kollidieren nicht.
+const keyOf = (m) => m.container + "/" + m.machine_name;
+const cards = new Map();       // key -> { root, refs, target, data, busy, msgTimer }
+const lastWriteAt = new Map(); // key -> performance.now() des letzten erfolgreichen Setzens
+const serverHeads = new Map(); // container -> { meta, prob }  (nur Server mit mehreren Maschinen)
+let layoutSignature = "";
 let inFlight = false;
 
 // ------------------------------------------------------------------ Karte erzeugen / aktualisieren
-function createCard(name) {
+function createCard(key, target) {
+  const name = target.name;
   const root = el("div", "card");
   const head = el("div", "card-head");
   const dot = el("span", "dot");
@@ -150,7 +170,7 @@ function createCard(name) {
     const btn = el("button", "", b.label);
     btn.type = "button";
     btn.dataset.status = b.status;
-    btn.addEventListener("click", () => setMachine(name, { status: b.status }));
+    btn.addEventListener("click", () => setMachine(key, { status: b.status }));
     actions.append(btn);
     return btn;
   });
@@ -158,8 +178,20 @@ function createCard(name) {
   const detail = el("label", "detail");
   const select = el("select");
   HEALTH_VALUES.forEach((v) => select.append(new Option(v, v)));
-  select.addEventListener("change", () => setMachine(name, { device_health: select.value }));
+  select.addEventListener("change", () => setMachine(key, { device_health: select.value }));
   detail.append(el("span", "", "Detail"), select);
+
+  const itemRow = el("div", "item-row");
+  const itemSelect = el("select");
+  ITEM_STATE_VALUES.forEach((v) => itemSelect.append(new Option(v, v)));
+  itemSelect.addEventListener("change", () => setMachine(key, { machinery_item_state: itemSelect.value }));
+  itemRow.append(el("span", "", "ItemState"), itemSelect);
+
+  const opRow = el("div", "op-row");
+  const opSelect = el("select");
+  OP_MODE_VALUES.forEach((v) => opSelect.append(new Option(v, v)));
+  opSelect.addEventListener("change", () => setMachine(key, { machinery_operation_mode: opSelect.value }));
+  opRow.append(el("span", "", "OpMode"), opSelect);
 
   const tempRow = el("div", "temp-row");
   const tempInput = el("input");
@@ -170,18 +202,18 @@ function createCard(name) {
   const submitTemp = () => {
     const raw = tempInput.value.trim();
     const num = Number(raw);
-    if (raw === "" || !Number.isFinite(num)) { showMessage(cards.get(name), "Bitte eine Temperatur eingeben", "err", 4000); return; }
-    setMachine(name, { temperature: num });
+    if (raw === "" || !Number.isFinite(num)) { showMessage(cards.get(key), "Bitte eine Temperatur eingeben", "err", 4000); return; }
+    setMachine(key, { temperature: num });
   };
   tempSet.addEventListener("click", submitTemp);
   tempInput.addEventListener("keydown", (e) => { if (e.key === "Enter") submitTemp(); });
-  tempAuto.addEventListener("click", () => setMachine(name, { resume_auto_temp: true }));
+  tempAuto.addEventListener("click", () => setMachine(key, { resume_auto_temp: true }));
   tempRow.append(el("span", "", "Temp."), tempInput, tempSet, tempAuto);
 
   const msg = el("div", "msg");
-  root.append(head, container, health, attrs, actions, detail, tempRow, msg);
+  root.append(head, container, health, attrs, actions, detail, itemRow, opRow, tempRow, msg);
 
-  return { root, refs: { container, health, attrValues, buttons, select, tempInput, tempSet, tempAuto, msg }, data: null, busy: false, msgTimer: null };
+  return { root, refs: { container, health, attrValues, buttons, select, itemSelect, opSelect, tempInput, tempSet, tempAuto, msg }, target, data: null, busy: false, msgTimer: null };
 }
 
 function applyData(card, m) {
@@ -198,10 +230,14 @@ function applyData(card, m) {
 
   refs.buttons.forEach((b) => b.classList.toggle("active", b.dataset.status === status));
   if (s && document.activeElement !== refs.select) refs.select.value = s.device_health_name;
+  if (s && document.activeElement !== refs.itemSelect) refs.itemSelect.value = s.machinery_item_state || "";
+  if (s && document.activeElement !== refs.opSelect) refs.opSelect.value = s.machinery_operation_mode || "";
 
   const disabled = !s || card.busy;
   refs.buttons.forEach((b) => { b.disabled = disabled; });
   refs.select.disabled = disabled;
+  refs.itemSelect.disabled = disabled;
+  refs.opSelect.disabled = disabled;
   refs.tempInput.disabled = disabled;
   refs.tempSet.disabled = disabled;
   refs.tempAuto.disabled = disabled || !(s && s.auto_temp_paused);
@@ -273,15 +309,16 @@ async function refresh() {
     setBanner("");
     const machines = body.machines;
 
-    const signature = machines.map((m) => m.machine_name).join("|");
-    if (signature !== namesSignature) reconcile(machines);
+    const signature = machines.map((m) => keyOf(m) + "#" + (m.server_machine_count > 1 ? "g" : "s")).join("|");
+    if (signature !== layoutSignature) reconcile(machines, signature);
 
     machines.forEach((m) => {
-      const card = cards.get(m.machine_name);
+      const card = cards.get(keyOf(m));
       // Wurde die Maschine waehrend dieser Abfrage gesetzt, ist das Abfrageergebnis veraltet.
-      if (card && !((lastWriteAt.get(m.machine_name) || 0) > t0)) applyData(card, m);
+      if (card && !((lastWriteAt.get(keyOf(m)) || 0) > t0)) applyData(card, m);
     });
     renderSummary(machines);
+    renderServerHeads(machines);
     document.getElementById("empty").style.display = machines.length ? "none" : "block";
     setConn("Aktualisiert " + new Date().toLocaleTimeString("de-DE"), false);
   } catch (err) {
@@ -292,37 +329,80 @@ async function refresh() {
   }
 }
 
-// Karten nur anlegen/entfernen/neu ordnen, wenn sich die Maschinenmenge aendert
-// (sonst wuerde ein geoeffnetes Dropdown beim Polling zuklappen).
-function reconcile(machines) {
-  const grid = document.getElementById("grid");
-  const names = new Set(machines.map((m) => m.machine_name));
-  for (const [name, card] of cards) {
-    if (!names.has(name)) { card.root.remove(); cards.delete(name); }
+// Karten nur anlegen/entfernen/neu ordnen, wenn sich die Maschinenmenge oder die Gruppierung aendert
+// (sonst wuerde ein geoeffnetes Dropdown beim Polling zuklappen). Vorhandene Karten bleiben erhalten und werden umgehaengt.
+// Einzelserver stehen in einem gemeinsamen Raster; jeder Server mit mehreren Maschinen bekommt einen eigenen Abschnitt.
+function reconcile(machines, signature) {
+  const root = document.getElementById("groups");
+  const keys = new Set(machines.map(keyOf));
+  for (const [k, card] of cards) {
+    if (!keys.has(k)) { card.root.remove(); cards.delete(k); }
   }
   machines.forEach((m) => {
-    if (!cards.has(m.machine_name)) cards.set(m.machine_name, createCard(m.machine_name));
-    grid.append(cards.get(m.machine_name).root);
+    if (!cards.has(keyOf(m))) cards.set(keyOf(m), createCard(keyOf(m), { container: m.container, name: m.machine_name }));
   });
-  namesSignature = machines.map((m) => m.machine_name).join("|");
+
+  root.textContent = "";
+  serverHeads.clear();
+  const singles = machines.filter((m) => m.server_machine_count <= 1);
+  if (singles.length) {
+    const grid = el("div", "grid");
+    singles.forEach((m) => grid.append(cards.get(keyOf(m)).root));
+    root.append(grid);
+  }
+  const multi = new Map();
+  machines.filter((m) => m.server_machine_count > 1).forEach((m) => {
+    if (!multi.has(m.container)) multi.set(m.container, []);
+    multi.get(m.container).push(m);
+  });
+  for (const [container, list] of multi) {
+    const section = el("section", "server");
+    const head = el("div", "server-head");
+    const meta = el("span", "smeta", list.length + " Maschinen · " + container);
+    const prob = el("span", "sprob");
+    head.append(el("span", "sname", list[0].server_name), meta, prob);
+    const grid = el("div", "grid");
+    list.forEach((m) => grid.append(cards.get(keyOf(m)).root));
+    section.append(head, grid);
+    root.append(section);
+    serverHeads.set(container, { meta, prob });
+  }
+  layoutSignature = signature;
+}
+
+// Problemzaehler je Server (Ueberschrift)
+function renderServerHeads(machines) {
+  for (const [container, head] of serverHeads) {
+    const c = { warning: 0, error: 0, unknown: 0 };
+    machines.filter((m) => m.container === container).forEach((m) => {
+      const st = m.state && ["warning", "error"].includes(m.state.status) ? m.state.status : (m.state ? null : "unknown");
+      if (st) c[st]++;
+    });
+    const parts = [];
+    if (c.error) parts.push(c.error + " Fehler");
+    if (c.warning) parts.push(c.warning + " Warnung");
+    if (c.unknown) parts.push(c.unknown + " nicht erreichbar");
+    head.prob.textContent = parts.join(" · ");
+    head.prob.className = "sprob " + (c.error ? "error" : c.warning ? "warning" : c.unknown ? "unknown" : "");
+  }
 }
 
 // ------------------------------------------------------------------ Status setzen
-async function setMachine(name, payload) {
-  const card = cards.get(name);
+async function setMachine(key, payload) {
+  const card = cards.get(key);
   if (!card || card.busy) return;
   card.busy = true;
   applyData(card, card.data);
   showMessage(card, "Setze…", "", 0);
   try {
-    const res = await fetch("/api/machines/" + encodeURIComponent(name) + "/set", {
+    const res = await fetch("/api/servers/" + encodeURIComponent(card.target.container) + "/machines/" + encodeURIComponent(card.target.name) + "/set", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     const body = await res.json();
     if (res.ok && body.ok) {
-      lastWriteAt.set(name, performance.now());
+      lastWriteAt.set(key, performance.now());
       card.busy = false;
       applyData(card, Object.assign({}, card.data, { state: body.state, error: null }));
       if ("temperature" in payload) card.refs.tempInput.value = "";
@@ -348,7 +428,9 @@ function describeUpdate(u) {
 }
 
 function renderSummaryFromCards() {
-  renderSummary([...cards.values()].map((c) => c.data));
+  const all = [...cards.values()].map((c) => c.data);
+  renderSummary(all);
+  renderServerHeads(all);
 }
 
 refresh();
