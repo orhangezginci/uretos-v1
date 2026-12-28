@@ -18,6 +18,9 @@ werden als Server mit einer Maschine behandelt (GET /opc/state).
 API:  GET  /api/machines                                       alle Maschinen (flach, mit server_name/container)
       POST /api/servers/<Container>/machines/<Name>/set        eindeutig, auch bei gleichen Namen auf mehreren Servern
       POST /api/machines/<Name>/set                            nur wenn der Name genau einmal vorkommt (sonst 409)
+      POST /api/servers/<Container>/machines/<Name>/shift      virtuelle Schicht: {"mode": "shift"|"manual"} oder {"fault": true|false}
+
+Laeuft die virtuelle Schicht (tools/shift-sim), liefert /api/machines je Maschine zusaetzlich "shift" (Modus, Phase).
 
 Nur Python-Standardbibliothek. Start:  python server.py   ->  http://127.0.0.1:8099
 """
@@ -37,6 +40,8 @@ from urllib.parse import quote, unquote, urlparse
 HOST = os.environ.get("SIMCTL_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SIMCTL_PORT", "8099"))
 CONTAINER_PREFIX = os.environ.get("SIMCTL_PREFIX", "uretos-machine-")
+# Virtuelle Schicht (tools/shift-sim): "control_port" ist nur in ihrem Container erreichbar
+SHIFT = {"container": os.environ.get("SIMCTL_SHIFT", "uretos-shift-sim"), "control_port": 8850}
 DISCOVERY_TTL_SEC = 5.0
 DOCKER_TIMEOUT_SEC = 6.0
 INDEX_FILE = Path(__file__).with_name("index.html")
@@ -178,6 +183,30 @@ def query_server(server: dict) -> list[dict]:
     return [dict(base, machine_name=placeholder, server_machine_count=1, state=None, error=error)]
 
 
+def query_shift() -> dict:
+    """status: running, off (Container laeuft nicht) oder unreachable; machines nach (Simulator-Container, Name)."""
+    try:
+        code, data = control_request(SHIFT, "GET", "/shift")
+        if code == 200:
+            return {"status": "running", "profile": data["profile"],
+                    "machines": {(m["simulator"], m["name"]): m for m in data["machines"]}}
+        error = f"Schicht antwortet mit HTTP {code}"
+    except (DockerError, ValueError, KeyError) as exc:
+        error = str(exc)
+    off = "No such container" in error or "is not running" in error
+    return {"status": "off" if off else "unreachable", "profile": None, "machines": {}}
+
+
+def collect_all() -> dict:
+    """Maschinen und virtuelle Schicht in einer Antwort (parallel abgefragt)."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(query_shift)
+        machines = collect_machines()
+        shift = pending.result()
+    by_machine = shift.pop("machines")
+    return {"machines": [dict(m, shift=by_machine.get((m["container"], m["machine_name"]))) for m in machines], "shift": shift}
+
+
 def collect_machines() -> list[dict]:
     """Alle Maschinen aller Server inkl. aktuellem Zustand (Server parallel abgefragt)."""
     servers = get_servers()
@@ -258,6 +287,26 @@ def set_machine(container: str | None, machine_name: str, payload) -> tuple[int,
     return 200, {"ok": True, "machine": machine_name, "container": container, "updated": sim.get("updated", {}), "state": state}
 
 
+def set_shift(container: str, machine_name: str, payload) -> tuple[int, dict]:
+    """Schaltet eine Maschine der virtuellen Schicht. Wertepruefung macht die Schicht."""
+    try:
+        server = find_server(container)
+        if server is None:
+            return 404, {"ok": False, "error": f"Unbekannter Server: {container}"}
+        listed = query_shift()["machines"]
+        if (container, machine_name) not in listed:
+            return 404, {"ok": False, "error": "Schicht läuft nicht oder steuert diese Maschine nicht"}
+        code, shift = control_request(SHIFT, "POST", f"/shift/machines/{quote(machine_name, safe='')}/set", payload)
+        if code != 200:
+            return code, {"ok": False, "error": shift.get("error", f"Schicht: HTTP {code}")}
+        code, state = sim_machine_request(server, machine_name, "state")
+        if code != 200:
+            return 502, {"ok": False, "error": f"Simulator: HTTP {code}"}
+    except (DockerError, ValueError, KeyError) as exc:
+        return 502, {"ok": False, "error": str(exc)}
+    return 200, {"ok": True, "machine": machine_name, "container": container, "shift": shift, "state": state}
+
+
 # ---------------------------------------------------------------- HTTP-Server
 
 class Handler(BaseHTTPRequestHandler):
@@ -286,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/machines":
             try:
-                self._json(200, {"ok": True, "machines": collect_machines()})
+                self._json(200, {"ok": True, **collect_all()})
             except DockerError as exc:
                 self._json(503, {"ok": False, "error": str(exc)})
             return
@@ -295,7 +344,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parts = [unquote(p) for p in urlparse(self.path).path.strip("/").split("/")]
-        if len(parts) == 6 and parts[:2] == ["api", "servers"] and parts[3] == "machines" and parts[5] == "set":
+        if len(parts) == 6 and parts[:2] == ["api", "servers"] and parts[3] == "machines" and parts[5] in ("set", "shift"):
             container, name = parts[2], parts[4]
         elif len(parts) == 4 and parts[:2] == ["api", "machines"] and parts[3] == "set":
             container, name = None, parts[2]
@@ -313,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": f"Ungueltiges JSON: {exc}"})
             return
 
-        code, body = set_machine(container, name, payload)
+        code, body = set_shift(container, name, payload) if parts[-1] == "shift" else set_machine(container, name, payload)
         self._json(code, body)
 
     def log_message(self, fmt: str, *args) -> None:

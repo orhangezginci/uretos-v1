@@ -2,15 +2,19 @@
 
   python3 scripts/test_virtual_shift.py
 """
+import json
 import logging
 import sys
+import threading
+import urllib.error
+import urllib.request
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools/shift-sim/src"))
-from main import NORMAL, MachineShift, parse_machines  # noqa: E402
+from main import NORMAL, MachineShift, control_server, parse_machines  # noqa: E402
 from plan import KINDS, day_plan, phase_at, temperature_at  # noqa: E402
 
 logging.disable(logging.CRITICAL)
@@ -60,6 +64,8 @@ check("and the fault follows", phase_at("realistic", 1, "M", hot.end).kind == "f
 
 # ---- control: a simulator without network
 class Fake:
+    host = "sim"
+
     def __init__(self):
         self.values, self.hours, self.held, self.sets = {**NORMAL, "temperature": 39.0}, 100.0, False, []
 
@@ -116,6 +122,66 @@ check("switching off returns to normal running", {k: fake.values[k] for k in NOR
 fake, shift = fresh()
 shift.tick(at(0)); fake.held = False; fake.values["temperature"] = 39.5; shift.tick(at(30))
 check("the simulator's own temperature pattern is no change by hand", shift.manual_until is None)
+
+# ---- remote control
+FAULT = {"device_health": "FAILURE", "machinery_item_state": "NotExecuting", "machinery_operation_mode": "Processing"}
+is_state = lambda fake, want: all(fake.values[k] == v for k, v in want.items())
+planned = lambda s: phase_at("demo", 1, "CNC-LATHE-04", at(s))
+quiet = next(s for s in range(0, 7200, 5) if planned(s).kind == "production" and (planned(s).end - at(s)).total_seconds() > 220)
+
+fake, shift = fresh()
+shift.tick(at(quiet)); shift.command({"mode": "manual"}, at(quiet + 1)); n = len(fake.sets)
+for s in range(5, 7200, 5):
+    shift.tick(at(quiet + s))
+shift.release(at(quiet + 7200))
+check("manual mode lasts, also when the shift is switched off", len(fake.sets) == n and shift.snapshot(at(quiet))["mode"] == "manual")
+shift.command({"mode": "shift"}, at(quiet)); shift.tick(at(quiet))
+check("back to shift takes over at once", len(fake.sets) == n + 1 and is_state(fake, planned(quiet).state))
+fake.hand({"device_health": "OFF_SPEC"}); shift.tick(at(quiet + 5))
+paused = shift.snapshot(at(quiet + 5))
+shift.command({"mode": "shift"}, at(quiet + 6)); shift.tick(at(quiet + 6))
+check("back to shift also ends the pause after a change by hand", paused["mode"] == "paused" and is_state(fake, NORMAL) and shift.snapshot(at(quiet + 6))["mode"] == "shift")
+
+fake, shift = fresh()
+temps = []
+for s in range(0, 215, 5):
+    if s == 20:
+        shift.command({"fault": True}, at(quiet + s))
+    shift.tick(at(quiet + s)); temps.append(fake.values["temperature"])
+    if s == 100:
+        during = is_state(fake, FAULT), shift.snapshot(at(quiet + s))
+check("fault on demand stops the machine and is reported", during[0] and during[1]["forced"] and during[1]["phase"] == "fault")
+check("it ends after 90 s and the plan goes on", is_state(fake, NORMAL) and shift.forced is None and shift.manual_until is None)
+check("it cools down and warms up without a jump", min(temps) < temps[3] - 5 and temps[-1] > min(temps) + 5 and max(abs(a - b) for a, b in zip(temps[3:], temps[4:])) < 3, f"{temps[3]}, {min(temps)}, {temps[-1]} °C")
+shift.command({"fault": True}, at(quiet)); shift.tick(at(quiet)); shift.command({"fault": False}, at(quiet + 5)); shift.tick(at(quiet + 5))
+check("it can be ended early", is_state(fake, NORMAL) and not shift.snapshot(at(quiet + 5))["forced"])
+shift.command({"fault": True}, at(quiet)); shift.tick(at(quiet)); fake.hand(NORMAL); shift.tick(at(quiet + 5))
+check("a change by hand wins over it", shift.snapshot(at(quiet + 5))["mode"] == "paused" and is_state(fake, NORMAL))
+
+fake, shift = fresh()
+server = control_server("demo", [shift], 0)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def call(path, body=None):
+    request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}", data=None if body is None else json.dumps(body).encode())
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+SET = "/shift/machines/CNC-LATHE-04/set"
+status, body = call(SET, {"fault": True})
+check("the interface applies a command at once", status == 200 and body["forced"] and is_state(fake, FAULT))
+status, body = call("/shift")
+check("and lists the machines", status == 200 and body["profile"] == "demo" and [(m["name"], m["simulator"], m["mode"]) for m in body["machines"]] == [("CNC-LATHE-04", "sim", "shift")])
+check("wrong commands are refused", [call(SET, b)[0] for b in ({}, [], {"mode": "x"}, {"fault": 1}, {"mode": "shift", "fault": True})] == [400] * 5 and call("/shift/machines/X/set", {})[0] == 404)
+call(SET, {"mode": "manual"})
+check("no fault on demand in manual mode", call(SET, {"fault": True})[0] == 400)
+server.shutdown()
+
 check("machine list is read", parse_machines("A=http://x:1, B=http://y:2") == {"A": "http://x:1", "B": "http://y:2"})
 check("every state is known to the simulator", all(m in ("None", "Processing", "Setup") and i in ("Executing", "NotExecuting", "OutOfService") for _, i, m, _ in KINDS.values()))
 sys.exit(1 if failed else 0)
