@@ -184,8 +184,10 @@ class MachineIdentity:
     serial: Optional[str] = None
     machine_type: Optional[str] = None
     software_version: Optional[str] = None
-    status: str = "ok"              # Neu: Initialer Status ('ok', 'warning', 'error')
-    error_code: Optional[str] = None # Neu: Optionaler Fehlercode bei Störung
+    status: str = "ok"              # Initialer Status ('ok', 'warning', 'error')
+    error_code: Optional[str] = None # Optionaler Fehlercode bei Störung
+    machine_id: Optional[str] = None # Explizite Maschinen-ID (wird vom Poller gesetzt)
+    endpoint_url: Optional[str] = None # OPC-UA Endpunkt (wird vom Poller gesetzt)
     sources: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
 
@@ -227,8 +229,10 @@ class MachineIdentity:
             "serial": self.serial,
             "machine_type": self.machine_type,
             "software_version": self.software_version,
-            "status": self.status,       # Neu im Dictionary für den Autoscan
-            "error_code": self.error_code, # Neu im Dictionary
+            "status": self.status,
+            "error_code": self.error_code,
+            "machine_id": self.machine_id,
+            "endpoint_url": self.endpoint_url,
             "confidence": self.confidence,
             "sources": self.sources,
             "extra": self.extra,

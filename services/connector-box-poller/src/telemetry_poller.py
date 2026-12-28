@@ -405,7 +405,7 @@ def send_status_update(
     return True
 
 
-async def poll_loop(tenant_id: str, box_id: str, machine_id: str, opc_endpoint: str):
+async def poll_loop(tenant_id: str, box_id: str, machine_id: str, node_name: str, opc_endpoint: str):
     last_reported_status_key: tuple[str, str | None] | None = None
     last_reported_item_state: str | None = None
     last_reported_op_mode: str | None = None
@@ -416,9 +416,9 @@ async def poll_loop(tenant_id: str, box_id: str, machine_id: str, opc_endpoint: 
             async with client:
                 log.info("Verbunden mit OPC-UA Server für Maschine %s bei %s", machine_id, opc_endpoint)
 
-                machine = await resolve_machine_node(client, machine_id)
+                machine = await resolve_machine_node(client, node_name)
                 if not machine:
-                    log.warning("Maschinenknoten fuer %s nicht gefunden! Suche erneut in 5s...", machine_id)
+                    log.warning("Maschinenknoten %s (ID %s) nicht gefunden! Suche erneut in 5s...", node_name, machine_id)
                     await asyncio.sleep(5)
                     continue
                 machine_name, machine_node = machine
@@ -556,10 +556,11 @@ async def poll_loop(tenant_id: str, box_id: str, machine_id: str, opc_endpoint: 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="uretOS Telemetry Poller")
-    parser.add_argument("--machine", required=True, help="Machine ID / Name")
+    parser.add_argument("--machine", required=True, help="Machine ID, wie vom Server vergeben")
+    parser.add_argument("--node-name", help="Name des Maschinenknotens in OPC-UA (Standard: Machine ID)")
     parser.add_argument("--endpoint", required=True, help="OPC-UA Endpoint URL")
     args = parser.parse_args()
 
     log.info("Initialisiere uretOS Telemetrie-Poller für Maschine %s bei %s", args.machine, args.endpoint)
     tenant_id, box_id = bootstrap_configuration()
-    asyncio.run(poll_loop(tenant_id, box_id, args.machine, args.endpoint))
+    asyncio.run(poll_loop(tenant_id, box_id, args.machine, args.node_name or args.machine, args.endpoint))

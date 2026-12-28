@@ -5,6 +5,8 @@ import subprocess
 import threading
 import math
 import requests
+from collections import Counter
+from dataclasses import dataclass
 from typing import Optional
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 from opc_inspector import inspect_machines
@@ -41,6 +43,15 @@ TAKEOVER_AFTER_SECONDS = int(os.environ.get("TAKEOVER_AFTER_SECONDS", 120))
 # Nach dem Pairing erst kurz warten, bevor Maschinen beansprucht werden, damit gleichzeitig startende Boxen
 # sich gegenseitig als gepairt sehen und der faire Anteil für alle gleich berechnet wird.
 INITIAL_CLAIM_DELAY_SECONDS = int(os.environ.get("INITIAL_CLAIM_DELAY_SECONDS", 15))
+
+
+@dataclass
+class OwnedMachine:
+    """Eine Maschine, die das Gateway dieser Box zugesprochen hat."""
+
+    machine_id: str    # vergibt der Server; darunter laufen Telemetrie und Status
+    name: str          # OPC-Name; damit findet der Telemetrie-Poller den Maschinenknoten
+    endpoint_url: str
 
 
 class OpcUaMdnsListener(ServiceListener):
@@ -137,11 +148,11 @@ def stop_all_workers(active_workers: dict[str, subprocess.Popen]) -> None:
 
 
 def stop_excess_workers(active_workers: dict[str, subprocess.Popen], allowed_ids: set[str]) -> None:
-    """Beendet Worker von Maschinen, die nicht mehr im lizenzierten Kontingent liegen."""
+    """Beendet die Worker aller Maschinen, deren ID nicht in `allowed_ids` steht."""
     for m_id, proc in list(active_workers.items()):
         if m_id not in allowed_ids:
             if proc.poll() is None:
-                log.info("Stoppe nicht mehr lizenzierten Worker für Maschine: %s", m_id)
+                log.info("Stoppe nicht mehr benötigten Worker für Maschine: %s", m_id)
                 proc.terminate()
                 try:
                     proc.wait(timeout=5)
@@ -150,14 +161,29 @@ def stop_excess_workers(active_workers: dict[str, subprocess.Popen], allowed_ids
             del active_workers[m_id]
 
 
-def machine_id_of(m) -> str:
-    return m.name  # inspect_machines liefert nur Maschinen mit echtem Namen
+def machines_by_key(machines: list) -> dict:
+    """
+    Ordnet jeder Maschine einen Schlüssel zu, an dem die Box sie beim nächsten Scan wiedererkennt:
+    Hersteller + Seriennummer, damit eine umbenannte Maschine dieselbe bleibt. Ohne Seriennummer, oder wenn
+    mehrere Maschinen dieselbe melden, zählt der Name. Der Schlüssel gilt nur in der Box, die ID vergibt der Server.
+    """
+    def serial_key(m) -> Optional[str]:
+        return f"serial:{m.manufacturer or ''}|{m.serial}".lower() if m.serial else None
+
+    uses = Counter(serial_key(m) for m in machines)
+    result: dict = {}
+    for m in machines:
+        key = serial_key(m)
+        if key and uses[key] > 1:
+            log.warning("Seriennummer %s ist mehrfach vergeben, Maschine %s wird am Namen erkannt.", m.serial, m.name)
+            key = None
+        result[key or f"name:{m.name}"] = m
+    return result
 
 
-def discover_all(endpoints: list[tuple[str, int]]) -> tuple[dict, dict[str, str]]:
-    """Inspiziert ALLE per mDNS gefundenen Endpoints (ohne Lizenzkappung) und liefert Maschinen + Endpoint-URLs."""
-    machines: dict = {}
-    endpoint_of: dict[str, str] = {}
+def discover_all(endpoints: list[tuple[str, int]]) -> dict:
+    """Inspiziert ALLE per mDNS gefundenen Endpoints (ohne Lizenzkappung) und liefert Schlüssel -> Maschine."""
+    machines: list = []
     for host, port in endpoints:
         try:
             found = inspect_machines(host, port, max_machines=50)
@@ -165,15 +191,16 @@ def discover_all(endpoints: list[tuple[str, int]]) -> tuple[dict, dict[str, str]
             log.warning("Inspektion von %s:%d fehlgeschlagen: %s", host, port, exc)
             continue
         for m in found:
-            mid = machine_id_of(m)
-            machines[mid] = m
-            endpoint_of[mid] = f"opc.tcp://{host}:{port}"
-    return machines, endpoint_of
+            m.machine_id = m.name  # Vorschlag; verbindlich ist die ID in der Antwort des Gateways
+            m.endpoint_url = f"opc.tcp://{host}:{port}"
+            machines.append(m)
+    return machines_by_key(machines)
 
 
-def register_machines(machines: list) -> tuple[str, str]:
+def register_machines(machines: list) -> tuple[str, str, list[str]]:
     """
-    Registriert Maschinen für diese Box beim Gateway. Das Gateway entscheidet verbindlich:
+    Registriert Maschinen für diese Box beim Gateway. Liefert (Ergebnis, Detail, IDs vom Server in
+    derselben Reihenfolge wie `machines`, nur bei ok). Das Gateway entscheidet verbindlich:
       200                      -> ok     (Maschine gehört dieser Box)
       409 machine_taken        -> taken  (gehört bereits einer anderen Box)
       409 box_limit_reached    -> limit  (Lizenz-/Hardwarelimit dieser Box erreicht)
@@ -186,20 +213,26 @@ def register_machines(machines: list) -> tuple[str, str]:
             timeout=15,
         )
     except Exception as exc:
-        return "error", str(exc)
+        return "error", str(exc), []
 
     if resp.status_code == 200:
-        return "ok", ""
+        try:
+            ids = [entry["machine_id"] for entry in resp.json()["machines"]]
+        except (ValueError, KeyError, TypeError):
+            ids = []
+        if len(ids) != len(machines) or not all(ids):
+            return "error", "Antwort des Gateways ohne passende Maschinen-IDs", []
+        return "ok", "", ids
     if resp.status_code == 409:
         try:
             code = resp.json().get("error_code")
         except ValueError:
             code = None
         if code == "machine_taken":
-            return "taken", resp.text
+            return "taken", resp.text, []
         if code == "box_limit_reached":
-            return "limit", resp.text
-    return "error", f"HTTP {resp.status_code}: {resp.text[:200]}"
+            return "limit", resp.text, []
+    return "error", f"HTTP {resp.status_code}: {resp.text[:200]}", []
 
 
 def count_paired_boxes(tenant_id: Optional[str]) -> int:
@@ -223,48 +256,99 @@ def claim_target(total_machines: int, boxes: int, limit: int, uptime_seconds: fl
     return limit if uptime_seconds >= TAKEOVER_AFTER_SECONDS else fair_share
 
 
-def sync_owned_machines(owned: set[str], discovered: dict) -> None:
+def remember(owned: dict[str, OwnedMachine], key: str, machine_id: str, m) -> None:
+    """Übernimmt den bestätigten Stand. Eine Maschinen-ID steht nie unter zwei Schlüsseln."""
+    for other in [k for k, o in owned.items() if o.machine_id == machine_id and k != key]:
+        del owned[other]
+    before = owned.get(key)
+    if before and (before.machine_id, before.name) != (machine_id, m.name):
+        log.info("Maschine %s (ID %s) heißt jetzt %s (ID %s).", before.name, before.machine_id, m.name, machine_id)
+    owned[key] = OwnedMachine(machine_id, m.name, m.endpoint_url)
+
+
+def follow_changed_keys(owned: dict[str, OwnedMachine], discovered: dict) -> None:
+    """Der Schlüssel wechselt, wenn eine Seriennummer dazukommt oder wegfällt: dann am Namen wiedererkennen."""
+    for key in [k for k in owned if k not in discovered]:
+        same_name = [k for k, m in discovered.items() if k not in owned and m.name == owned[key].name]
+        # Zwei verschiedene Seriennummern sind zwei Maschinen, auch bei gleichem Namen
+        if len(same_name) == 1 and not (key.startswith("serial:") and same_name[0].startswith("serial:")):
+            owned[same_name[0]] = owned.pop(key)
+
+
+def sync_owned_machines(owned: dict[str, OwnedMachine], discovered: dict) -> None:
     """Meldet die bereits gehaltenen Maschinen erneut (Heartbeat/Update) und gibt verlorene frei."""
-    visible = [discovered[i] for i in sorted(owned) if i in discovered]
+    follow_changed_keys(owned, discovered)
+    visible = [k for k in sorted(owned) if k in discovered]
     if not visible:
         return
-    outcome, detail = register_machines(visible)
+    outcome, detail, ids = register_machines([discovered[k] for k in visible])
     if outcome == "ok":
+        for key, machine_id in zip(visible, ids):
+            remember(owned, key, machine_id, discovered[key])
         return
     if outcome in ("taken", "limit"):
         # Batch abgelehnt: einzeln prüfen und Maschinen, die inzwischen anderen gehören, verwerfen
-        for m in visible:
-            single, _ = register_machines([m])
-            if single == "taken":
-                log.warning("Maschine %s gehört inzwischen einer anderen Box.", machine_id_of(m))
-                owned.discard(machine_id_of(m))
+        for key in visible:
+            m = discovered[key]
+            single, _, ids = register_machines([m])
+            if single == "ok":
+                remember(owned, key, ids[0], m)
+            elif single == "taken":
+                log.warning("Maschine %s gehört inzwischen einer anderen Box.", m.name)
+                owned.pop(key, None)
     else:
         log.warning("Synchronisation der eigenen Maschinen fehlgeschlagen: %s", detail)
 
 
-def claim_new_machines(owned: set[str], discovered: dict, target: int, taken_at: dict[str, float], now: float) -> None:
+def claim_new_machines(
+    owned: dict[str, OwnedMachine], discovered: dict, target: int, taken_at: dict[str, float], now: float
+) -> None:
     """Beansprucht beim Gateway freie Maschinen, bis `target` erreicht ist (das Gateway verhindert Doppelbelegung)."""
-    for mid in sorted(discovered):
+    for key, m in sorted(discovered.items(), key=lambda item: (item[1].name, item[0])):
         if len(owned) >= target:
             return
-        if mid in owned:
+        if key in owned:
             continue
-        last = taken_at.get(mid)
+        last = taken_at.get(key)
         if last is not None and now - last < CLAIM_RETRY_SECONDS:
             continue
-        outcome, detail = register_machines([discovered[mid]])
+        outcome, detail, ids = register_machines([m])
         if outcome == "ok":
-            owned.add(mid)
-            taken_at.pop(mid, None)
-            log.info("Maschine %s übernommen (%d/%d).", mid, len(owned), target)
+            remember(owned, key, ids[0], m)
+            taken_at.pop(key, None)
+            log.info("Maschine %s (ID %s) übernommen (%d/%d).", m.name, ids[0], len(owned), target)
         elif outcome == "taken":
-            taken_at[mid] = now
+            taken_at[key] = now
         elif outcome == "limit":
             log.info("Boxlimit laut Gateway erreicht, keine weiteren Maschinen.")
             return
         else:
-            log.warning("Übernahme von Maschine %s fehlgeschlagen: %s", mid, detail)
+            log.warning("Übernahme von Maschine %s fehlgeschlagen: %s", m.name, detail)
             return
+
+
+def worker_command(machine: OwnedMachine) -> list[str]:
+    return [
+        "python", "telemetry_poller.py",
+        "--machine", machine.machine_id,
+        "--node-name", machine.name,
+        "--endpoint", machine.endpoint_url,
+    ]
+
+
+def run_workers(active_workers: dict[str, subprocess.Popen], machines: list[OwnedMachine]) -> None:
+    """Ein Telemetrie-Poller je Maschine. Neu gestartet wird er nach einem Absturz und bei neuem Namen oder Endpoint."""
+    stop_excess_workers(active_workers, {m.machine_id for m in machines})
+    for machine in machines:
+        command = worker_command(machine)
+        proc = active_workers.get(machine.machine_id)
+        if proc is not None and proc.args != command:
+            stop_excess_workers(active_workers, set(active_workers) - {machine.machine_id})
+            proc = None
+        if proc is None or proc.poll() is not None:
+            log.info("Starte nativen Telemetrie-Poller-Subprozess für Maschine: %s (ID %s) bei %s",
+                     machine.name, machine.machine_id, machine.endpoint_url)
+            active_workers[machine.machine_id] = subprocess.Popen(command)
 
 
 def main() -> None:
@@ -298,9 +382,8 @@ def main() -> None:
 
     # 2. Hauptschleife: Lizenz-Sync, mDNS-Inspektion, Maschinen beanspruchen & Subprozess-Verwaltung
     active_workers: dict[str, subprocess.Popen] = {}
-    owned: set[str] = set()                 # vom Gateway dieser Box zugesprochene Maschinen
-    taken_at: dict[str, float] = {}         # Maschine -> Zeitpunkt, zu dem sie als "belegt" gemeldet wurde
-    known_endpoints: dict[str, str] = {}
+    owned: dict[str, OwnedMachine] = {}     # Schlüssel (machines_by_key) -> dieser Box zugesprochene Maschine
+    taken_at: dict[str, float] = {}         # Schlüssel -> Zeitpunkt, zu dem die Maschine als "belegt" gemeldet wurde
     last_summary = None
     started_at = time.monotonic()
 
@@ -336,8 +419,7 @@ def main() -> None:
                     time.sleep(POLL_INTERVAL)
                     continue
 
-                discovered, endpoint_of = discover_all(endpoints)
-                known_endpoints.update(endpoint_of)
+                discovered = discover_all(endpoints)
                 if not discovered:
                     log.warning("Keine gültigen OPC-UA Maschinen-Knoten bei der Inspektion gefunden.")
                     time.sleep(POLL_INTERVAL)
@@ -352,43 +434,23 @@ def main() -> None:
                     claim_new_machines(owned, discovered, target, taken_at, now)
 
                 # Harte Kappung auf das lizenzierte Kontingent (max. 5)
-                active_ids = sorted(owned)[:max_licensed_machines]
+                active = sorted(owned.values(), key=lambda o: o.machine_id)[:max_licensed_machines]
 
-                summary = (tuple(active_ids), target, boxes)
+                summary = (tuple((o.machine_id, o.name) for o in active), target, boxes)
                 if summary != last_summary:
                     log.info(
                         "Zuweisung Box %s: %d/%d Maschinen (Ziel %d bei %d Box(en), %d im Netz gefunden): %s",
                         HARDWARE_ID,
-                        len(active_ids),
+                        len(active),
                         max_licensed_machines,
                         target,
                         boxes,
                         len(discovered),
-                        ", ".join(active_ids) or "-",
+                        ", ".join(o.name for o in active) or "-",
                     )
                     last_summary = summary
 
-                for m_id in active_ids:
-                    endpoint_url = known_endpoints.get(m_id)
-
-                    # Fallback falls kein mDNS-Mapping existiert
-                    if not endpoint_url:
-                        safe_host = m_id.lower().replace("_", "-")
-                        if not safe_host.startswith("machine-"):
-                            safe_host = safe_host.replace("cnc-", "machine-")
-                        endpoint_url = f"opc.tcp://{safe_host}:4840"
-
-                    if m_id not in active_workers or active_workers[m_id].poll() is not None:
-                        log.info("Starte nativen Telemetrie-Poller-Subprozess für Maschine: %s bei %s", m_id, endpoint_url)
-                        cmd = [
-                            "python", "telemetry_poller.py",
-                            "--machine", m_id,
-                            "--endpoint", endpoint_url
-                        ]
-                        proc = subprocess.Popen(cmd)
-                        active_workers[m_id] = proc
-
-                stop_excess_workers(active_workers, set(active_ids))
+                run_workers(active_workers, active)
 
             except Exception as exc:
                 log.error("Fehler in der Polling-/Inspektionsschleife: %s", exc)
