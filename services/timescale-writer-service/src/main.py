@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime
 
 import pika
 
@@ -22,81 +23,76 @@ RABBITMQ_URL = os.environ.get(
 )
 EXCHANGE = "uretos.events"
 QUEUE_NAME = "timescale_writer_queue"
-ROUTING_KEY_STATUS = "uretos.machine.event.status_changed"
-ROUTING_KEY_TELEMETRY = "uretos.machine.event.telemetry_updated"
+STATUS_EVENT = "uretos.machine.event.status_changed"
+TELEMETRY_EVENT = "uretos.machine.event.telemetry_updated"
+
+
+class InvalidEvent(ValueError):
+    """Event ohne die nötigen Angaben: verwerfen."""
+
+
+def handle_status(tenant_id: str, machine_id: str, at: datetime, data: dict) -> None:
+    status = data.get("status")
+    if not status:
+        raise InvalidEvent("missing status")
+    log.info("Received status event for machine_id=%s tenant_id=%s status=%s", machine_id, tenant_id, status)
+    insert_machine_state(tenant_id, machine_id, status, data.get("error_code"), at)
+
+
+def handle_telemetry(tenant_id: str, machine_id: str, at: datetime, data: dict) -> None:
+    telemetry_data = data.get("telemetry") or {}
+    log.info("Received telemetry event for machine_id=%s tenant_id=%s", machine_id, tenant_id)
+
+    insert_telemetry(
+        tenant_id=tenant_id,
+        machine_id=machine_id,
+        at=at,
+        temperature=telemetry_data.get("temperature"),
+        parts_produced=telemetry_data.get("parts_produced"),
+        spindle_rotating=telemetry_data.get("spindle_rotating"),
+        operation_hours=telemetry_data.get("operation_hours"),
+        power_on_hours=telemetry_data.get("power_on_hours"),
+        machinery_item_state=telemetry_data.get("machinery_item_state"),
+        machinery_operation_mode=telemetry_data.get("machinery_operation_mode"),
+    )
+
+    # Status aus Telemetrie in machine_states speichern (Dedup erfolgt in insert_machine_state)
+    if telemetry_data.get("status"):
+        insert_machine_state(tenant_id, machine_id, telemetry_data["status"], telemetry_data.get("error_code"), at)
+
+
+HANDLERS = {
+    STATUS_EVENT: handle_status,
+    TELEMETRY_EVENT: handle_telemetry,
+}
 
 
 def callback(ch, method, properties, body):
+    """Einziger Consumer der Queue: bei mehreren verteilt RabbitMQ die Events reihum, ohne auf den Typ zu achten."""
     try:
         envelope = loads(body)
+        handler = HANDLERS.get(envelope["type"])
+        if handler is None:
+            raise InvalidEvent(f"unsupported type '{envelope['type']}'")
+
         data = envelope.get("data", {})
         tenant_id = envelope.get("tenantid") or data.get("tenant_id")
         machine_id = data.get("machine_id") or envelope.get("subject")
-        status = data.get("status")
-        error_code = data.get("error_code")
-
-        if not tenant_id or not machine_id or not status:
-            log.error("Invalid event payload - missing tenant_id, machine_id or status. Dropping.")
-            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-            return
-
-        log.info("Received status event for machine_id=%s tenant_id=%s status=%s", machine_id, tenant_id, status)
-
-        insert_machine_state(tenant_id, machine_id, status, error_code)
-        ch.basic_ack(delivery_tag=method.delivery_tag)
-
-    except TenantNotFound as exc:
-        log.error("Tenant not found: %s. Dropping event.", exc)
-        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-    except Exception:
-        log.exception("Error processing machine status event")
-        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-
-
-def callback_telemetry(ch, method, properties, body):
-    try:
-        envelope = loads(body)
-        data = envelope.get("data", {})
-        telemetry_data = data.get("telemetry", {})
-        tenant_id = envelope.get("tenantid") or data.get("tenant_id")
-        machine_id = data.get("machine_id") or envelope.get("subject")
-
         if not tenant_id or not machine_id:
-            log.error("Invalid telemetry event payload - missing tenant_id or machine_id. Dropping.")
-            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-            return
+            raise InvalidEvent("missing tenant_id or machine_id")
 
-        log.info("Received telemetry event for machine_id=%s tenant_id=%s", machine_id, tenant_id)
-
-        insert_telemetry(
-            tenant_id=tenant_id,
-            machine_id=machine_id,
-            temperature=telemetry_data.get("temperature"),
-            parts_produced=telemetry_data.get("parts_produced"),
-            spindle_rotating=telemetry_data.get("spindle_rotating"),
-            operation_hours=telemetry_data.get("operation_hours"),
-            power_on_hours=telemetry_data.get("power_on_hours"),
-            machinery_item_state=telemetry_data.get("machinery_item_state"),
-            machinery_operation_mode=telemetry_data.get("machinery_operation_mode"),
-        )
-
-        # Status aus Telemetrie in machine_states speichern (Dedup erfolgt in insert_machine_state)
-        tel_status = telemetry_data.get("status")
-        tel_error_code = telemetry_data.get("error_code")
-        if tel_status:
-            insert_machine_state(tenant_id, machine_id, tel_status, tel_error_code)
-            log.info(
-                "Status via Telemetrie für machine_id=%s tenant_id=%s status=%s",
-                machine_id, tenant_id, tel_status,
-            )
-
+        # Zeit des Events, nicht des Speicherns: sonst verfälscht ein Rückstau in der Queue die Historie
+        handler(tenant_id, machine_id, datetime.fromisoformat(envelope["time"]), data)
         ch.basic_ack(delivery_tag=method.delivery_tag)
 
+    except InvalidEvent as exc:
+        log.error("Invalid event payload - %s. Dropping.", exc)
+        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
     except TenantNotFound as exc:
         log.error("Tenant not found: %s. Dropping event.", exc)
         ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
     except Exception:
-        log.exception("Error processing machine telemetry event")
+        log.exception("Error processing machine event")
         ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
 
 
@@ -107,14 +103,13 @@ def main():
 
     channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
     channel.queue_declare(queue=QUEUE_NAME, durable=True)
-    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=ROUTING_KEY_STATUS)
-    channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=ROUTING_KEY_TELEMETRY)
+    for event_type in HANDLERS:
+        channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=event_type)
 
     channel.basic_qos(prefetch_count=1)
     channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback)
-    channel.basic_consume(queue=QUEUE_NAME, on_message_callback=callback_telemetry)
 
-    log.info("Waiting for machine events on '%s' and '%s'...", ROUTING_KEY_STATUS, ROUTING_KEY_TELEMETRY)
+    log.info("Waiting for machine events on %s...", ", ".join(HANDLERS))
     try:
         channel.start_consuming()
     except KeyboardInterrupt:

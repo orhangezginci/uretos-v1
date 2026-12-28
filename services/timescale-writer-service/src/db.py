@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from datetime import datetime
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Engine
@@ -101,7 +102,7 @@ def _get_tenant_engine(tenant_id: str) -> Engine:
     return engine
 
 
-def insert_machine_state(tenant_id: str, machine_id: str, status: str, error_code: str | None) -> None:
+def insert_machine_state(tenant_id: str, machine_id: str, status: str, error_code: str | None, at: datetime) -> None:
     """Schreibt Maschinenzustände typsicher über eine SQLAlchemy Session.
 
     Nur schreiben, wenn sich Status oder error_code zum letzten DB-Eintrag
@@ -119,6 +120,7 @@ def insert_machine_state(tenant_id: str, machine_id: str, status: str, error_cod
         if last is not None and last.status == status and last.error_code == error_code:
             return
         state = MachineStateModel(
+            time=at,
             tenant_id=tenant_id,
             machine_id=machine_id,
             status=status,
@@ -158,6 +160,7 @@ def ensure_telemetry_table(tenant_id: str) -> None:
 def insert_telemetry(
     tenant_id: str,
     machine_id: str,
+    at: datetime,
     temperature: float | None = None,
     parts_produced: int | None = None,
     spindle_rotating: bool | None = None,
@@ -171,6 +174,7 @@ def insert_telemetry(
     ensure_telemetry_table(tenant_id)
     with Session(engine) as session:
         row = TelemetryModel(
+            time=at,
             tenant_id=tenant_id,
             machine_id=machine_id,
             temperature=temperature,
