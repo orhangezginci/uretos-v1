@@ -16,8 +16,10 @@ class MachineStateModel(Base):
     __tablename__ = "machine_states"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # Teil des Schlüssels: ohne die Zeit darin kann TimescaleDB die Tabelle nicht nach Zeit aufteilen
     time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
+        primary_key=True,
         default=lambda: datetime.now(timezone.utc),
         nullable=False
     )

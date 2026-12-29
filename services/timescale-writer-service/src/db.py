@@ -8,7 +8,7 @@ import os
 import time
 from datetime import datetime
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -25,6 +25,9 @@ SYSTEM_DB_URL = os.environ.get(
 SCHEMA_RETRY_ATTEMPTS = int(os.environ.get("TENANT_DB_RETRY_ATTEMPTS", "6"))
 SCHEMA_RETRY_DELAY_SECONDS = float(os.environ.get("TENANT_DB_RETRY_DELAY_SECONDS", "2"))
 
+# Zwei Writer dürfen die Tabelle nicht gleichzeitig umbauen
+_SCHEMA_LOCK_KEY = 724_002
+
 _system_engine = create_engine(SYSTEM_DB_URL, pool_pre_ping=True)
 _tenant_engines: dict[str, Engine] = {}
 
@@ -39,20 +42,37 @@ def init_db() -> None:
         conn.execute(text("SELECT 1"))
 
 
+def _make_states_hypertable(engine: Engine) -> None:
+    """Macht machine_states zur Hypertable, auch wenn sie noch den alten Schlüssel (nur id) und schon Daten hat.
+    Alles in einer Transaktion: Geht etwas schief, bleibt die Tabelle, wie sie war."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _SCHEMA_LOCK_KEY})
+        key = inspect(conn).get_pk_constraint("machine_states")
+        if "time" not in key["constrained_columns"]:
+            logger.info("machine_states: Schlüssel wird um die Zeit erweitert, Daten bleiben erhalten")
+            name = engine.dialect.identifier_preparer.quote(key["name"])
+            conn.execute(text(f"ALTER TABLE machine_states DROP CONSTRAINT {name}, ADD PRIMARY KEY (id, time)"))
+        conn.execute(text("SELECT create_hypertable('machine_states', 'time', if_not_exists => TRUE, migrate_data => TRUE)"))
+
+
 def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:
-    """Erstellt die Tabelle deklarativ über SQLAlchemy und konfiguriert sie als Hypertable."""
+    """Legt machine_states mit Index an und macht daraus eine Hypertable."""
     for attempt in range(1, SCHEMA_RETRY_ATTEMPTS + 1):
         try:
-            # SQLAlchemy-Modell erzeugt die Tabelle konform zu Postgres-Standards
-            MachineStateModel.__table__.create(bind=engine, checkfirst=True)
-
-            # TimescaleDB Hypertable & Indizes über raw connection initialisieren
             with engine.begin() as conn:
-                conn.execute(text("SELECT create_hypertable('machine_states', 'time', if_not_exists => TRUE);"))
+                conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _SCHEMA_LOCK_KEY})
+                MachineStateModel.__table__.create(bind=conn, checkfirst=True)
                 conn.execute(text("""
-                    CREATE INDEX IF NOT EXISTS idx_machine_states_latest 
+                    CREATE INDEX IF NOT EXISTS idx_machine_states_latest
                     ON machine_states (tenant_id, machine_id, time DESC);
                 """))
+            try:
+                _make_states_hypertable(engine)
+            except OperationalError:
+                raise
+            except Exception:
+                # Als normale Tabelle funktioniert sie weiter: lieber so speichern als Statuswechsel verlieren
+                logger.exception("machine_states von '%s' ist keine Hypertable, sie wird normal weiter genutzt", tenant_id)
             return
         except OperationalError:
             if attempt == SCHEMA_RETRY_ATTEMPTS:
@@ -62,10 +82,6 @@ def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:
                 tenant_id, attempt, SCHEMA_RETRY_ATTEMPTS,
             )
             time.sleep(SCHEMA_RETRY_DELAY_SECONDS)
-        except Exception as e:
-            # Falls TimescaleDB in der Tenant-Instanz evtl. zickt oder schon Hypertable ist
-            logger.warning(f"Hinweis bei Hypertable-Initialisierung für Tenant {tenant_id}: {e}")
-            return
 
 
 def _get_tenant_engine(tenant_id: str) -> Engine:
