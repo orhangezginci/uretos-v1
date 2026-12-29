@@ -186,6 +186,8 @@ uretOS then waits for customers and connector boxes. Continue with [Connect a re
 
 ## Connect a real shopfloor
 
+You can do steps 1 and 2 with the commands below, or create the customer and the box in the [admin panel](#admin-panel).
+
 **1. Create the customer.** The ID uses lower-case letters, digits and hyphens. This starts a database container and takes a few seconds.
 
 ```bash
@@ -194,16 +196,12 @@ curl -X POST http://localhost:8080/v1/tenants \
   -d '{"tenant_id": "my-company"}'
 ```
 
-**2. Register and pair the box.** You choose the hardware ID; it must be unique.
+**2. Register the box.** You choose the hardware ID; it must be unique.
 
 ```bash
 curl -X POST http://localhost:8080/v1/connector-boxes \
   -H "Content-Type: application/json" \
   -d '{"tenant_id": "my-company", "hardware_id": "box-hall-1", "mac_address": "00:11:22:33:44:55"}'
-
-curl -X POST http://localhost:8080/v1/connector-boxes/pair \
-  -H "Content-Type: application/json" \
-  -d '{"hardware_id": "box-hall-1"}'
 ```
 
 **3. Start the box** on a Linux computer in the same network as the machines. It needs this repository, OPC UA access to the machines and HTTP access to the gateway.
@@ -213,6 +211,8 @@ BOX_HARDWARE_ID=box-hall-1 GATEWAY_URL=http://<uretos-server>:8080 \
   docker compose -f connector-box.yaml up -d
 ```
 
+The box pairs itself when it starts: it reports to the gateway with its ID, is paired on first contact, and then looks for machines. If it is not registered yet, it keeps trying until it is.
+
 Docker Desktop on macOS and Windows does not pass mDNS on, so a box there finds no machines in your network.
 
 **4. Check the result.** After about a minute the machines are listed:
@@ -220,6 +220,22 @@ Docker Desktop on macOS and Windows does not pass mDNS on, so a box there finds 
 ```bash
 curl "http://localhost:8080/v1/machines?tenant_id=my-company"
 ```
+
+### Admin panel
+
+A simple internal page to create and list customers and connector boxes. It uses the same `gateway-api` calls as the commands above.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate   # .venv only once
+pip install -r tools/admin-panel/requirements.txt
+SUPER_ADMIN_USER=<name> SUPER_ADMIN_PASSWORD=<password> streamlit run tools/admin-panel/app.py
+```
+
+The fixed versions in `requirements.txt` need Python 3.13 or older. With Python 3.14, use `pip install streamlit requests` instead.
+
+Then open <http://localhost:8501>. Without the two variables, the login is `admin` / `changeme`. `GATEWAY_URL` selects another uretOS server.
+
+When a customer is created, uretOS generates the user names and passwords for its database and its RabbitMQ area. They are stored in the system database, used only by the services and never shown. They are **not** logins for people: user accounts for customers do not exist yet.
 
 ### What a machine needs
 
@@ -290,12 +306,11 @@ None of the APIs has a login yet.
 |---|---|
 | `POST /v1/tenants`, `GET /v1/tenants` | Create and list customers |
 | `POST /v1/connector-boxes`, `GET /v1/connector-boxes` | Register and list boxes |
-| `POST /v1/connector-boxes/pair` | Pair a box |
 | `GET /v1/connector-boxes/{hardware_id}/machines` | Machines of a box |
 | `GET /v1/machines?tenant_id=` | Machines of a customer |
 | `GET /healthz` | Health check |
 
-Used by the connector boxes themselves: `POST /v1/connector-boxes/handshake`, `/autoscan`, `/discovered` and `/status`, `GET /v1/connector-boxes/status` and `/active-scan`, `POST /v1/telemetry`, `PATCH /v1/machines/{machine_id}/status`.
+Used by the connector boxes themselves: `POST /v1/connector-boxes/handshake`, `/pair`, `/autoscan`, `/discovered` and `/status`, `GET /v1/connector-boxes/status` and `/active-scan`, `POST /v1/telemetry`, `PATCH /v1/machines/{machine_id}/status`.
 
 ### shopfloor-bff-api (port 8888)
 
@@ -420,7 +435,7 @@ The database containers of customers are not part of the Compose file and keep r
 |---|---|
 | `network uretos-tenant-net ... could not be found` | Run `docker network create uretos-tenant-net`. |
 | Connector box stops at once | `BOX_HARDWARE_ID` is missing. The log says so. |
-| Box runs but finds no machines | It must be paired and in the same network as the machines. The machines must announce themselves by mDNS. |
+| Box runs but finds no machines | Its ID must be registered in uretOS, and it must be in the same network as the machines. The machines must announce themselves by mDNS. |
 | Machine found but not assigned | All boxes of the customer are full (five machines each), or several machines have the same name and no unique serial number. See the box log. |
 | Machine is offline | The box log shows whether the OPC UA connection fails. |
 | Machine shows "no status" | It has none of the status values listed under [What a machine needs](#what-a-machine-needs). |
@@ -430,7 +445,9 @@ The database containers of customers are not part of the Compose file and keep r
 
 uretOS in its current state belongs on a development computer or in a closed test network.
 
-- **No login.** Anyone who can reach ports 8080 or 8888 can read and change the data of every customer.
+- **No login.** Anyone who can reach ports 8080 or 8888 can read and change the data of every customer. The login of the admin panel protects only its page, not the gateway behind it.
+- **Weak box pairing.** The hardware ID is enough to pair a box. The pairing token is created but not checked.
+- **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
 - **Development passwords.** Broker, databases and the token secret use values that are public in this repository.
 - **Open administration.** The Traefik dashboard has no password. RabbitMQ and the system database are reachable from the network.
 - **Docker access.** `tenant-provisioning-service` creates containers through a Docker proxy. Whoever controls that proxy controls the host.
