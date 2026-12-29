@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Runs test_users.py against user-command-service and user-query-service on a throwaway RabbitMQ
-# and throwaway databases, without any connection to the running uretOS.
+# Runs a test, by default test_users.py, against <SERVICE>-command-service and <SERVICE>-query-service
+# on a throwaway RabbitMQ and throwaway databases, without any connection to the running uretOS.
 #   docker compose build user-command-service user-query-service && scripts/test_users.sh
 set -euo pipefail
+SERVICE="${SERVICE:-user}"
+TEST="${TEST:-test_users.py}"
+SECRETS="${SECRETS:-argon2id\$|c2FsdHNhbHRzYWx0|plain-secret|@firma-a}"  # must not show up in any log
 cd "$(dirname "$0")/.."
 NAME="uretos-test-users-$$"
 cleanup() {
@@ -34,19 +37,20 @@ RABBIT="amqp://test:test@$NAME-rabbitmq:5672/"
 DB="postgresql+psycopg://postgres:test@$NAME-db:5432"
 for side in command query; do
   docker run -d --name "$NAME-$side" --network "$NAME" -e RABBITMQ_URL="$RABBIT" -e SYSTEM_DB_URL="$DB/system_db" \
-    "uretos-v1-user-$side-service" >/dev/null
+    "uretos-v1-$SERVICE-$side-service" >/dev/null
 done
 sleep 4
 result=0
 docker run --rm -i --network "$NAME" -e PYTHONDONTWRITEBYTECODE=1 -e RABBITMQ_URL="$RABBIT" -e TEST_DB="$DB" \
-  uretos-v1-user-command-service python - < scripts/test_users.py || result=1
+  -v "$PWD/contracts/activation_key.py:/app/src/activation_key.py:ro" \
+  "uretos-v1-$SERVICE-command-service" python - < "scripts/$TEST" || result=1
 
-# Password hashes and e-mails must not show up in any log.
 logs="$(docker logs "$NAME-command" 2>&1; docker logs "$NAME-query" 2>&1; docker logs "$NAME-db" 2>&1)"
-if grep -qE 'argon2id\$|c2FsdHNhbHRzYWx0|plain-secret' <<<"$logs"; then
-  echo "FAIL  a password or hash is in the logs"; result=1
+if grep -qE "$SECRETS" <<<"$logs"; then
+  echo "FAIL  a secret or hash is in the logs"; result=1
 else
-  echo "PASS  no password and no hash in the logs"
+  echo "PASS  no secret and no hash in the logs"
 fi
+[ "$result" = 0 ] || grep -E "$SECRETS" <<<"$logs" | cut -c1-160 | head -5
 [ "$result" = 0 ] || { echo "--- service logs"; docker logs "$NAME-command" 2>&1 | grep -v pika | tail -20; }
 exit "$result"

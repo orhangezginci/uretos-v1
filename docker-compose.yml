@@ -287,6 +287,32 @@ services:
       - tenant-net
     restart: unless-stopped
 
+  licence-command-service:
+    build: ./services/licence-command-service
+    container_name: uretos-licence-command-service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      system-postgres:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: "amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/"
+      SYSTEM_DB_URL: "postgresql+psycopg://uretos_system:uretos_system_dev_pass@system-postgres:5432/uretos_system"
+    restart: unless-stopped
+
+  licence-query-service:
+    build: ./services/licence-query-service
+    container_name: uretos-licence-query-service
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      system-postgres:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: "amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/"
+      SYSTEM_DB_URL: "postgresql+psycopg://uretos_system:uretos_system_dev_pass@system-postgres:5432/uretos_system"
+    restart: unless-stopped
+
   machine-query-service:
     build: ./services/machine-query-service
     container_name: uretos-machine-query-service
