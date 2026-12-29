@@ -1,18 +1,23 @@
+# Virtueller Shopfloor: Maschinensimulatoren und Demo-Boxen. Eigenes Compose-Projekt mit eigenem Netz, uretOS
+# startet ohne ihn. Die Boxen erreichen uretOS nur über die Adresse des Gateways, wie eine echte Box in der Halle.
+#   docker compose --project-directory . -f shopfloor.yaml up -d      (kompletter Demo-Start mit Kunde: ./start.sh)
+name: uretos-shopfloor
 networks:
   default:
-  tenant-net:
+    name: uretos-shopfloor
 
 services:
   connector-box-01:
     build: ./services/connector-box-poller
     container_name: uretos-connector-box-01
     environment:
-      - GATEWAY_URL=http://gateway-api:8080
+      - GATEWAY_URL=http://host.docker.internal:8080
       - BOX_HARDWARE_ID=sim-box-01
       - POLL_INTERVAL_SECONDS=5
+    extra_hosts:
+      - host.docker.internal:host-gateway
     networks:
       - default
-      - tenant-net
     restart: unless-stopped
     depends_on:
       shopfloor-initializer:
@@ -21,12 +26,13 @@ services:
     build: ./services/connector-box-poller
     container_name: uretos-connector-box-02
     environment:
-      - GATEWAY_URL=http://gateway-api:8080
+      - GATEWAY_URL=http://host.docker.internal:8080
       - BOX_HARDWARE_ID=sim-box-02
       - POLL_INTERVAL_SECONDS=5
+    extra_hosts:
+      - host.docker.internal:host-gateway
     networks:
       - default
-      - tenant-net
     restart: unless-stopped
     depends_on:
       shopfloor-initializer:
@@ -161,10 +167,10 @@ services:
       - ./scripts/register_full_shopfloor.py:/app/register_full_shopfloor.py
     working_dir: /app
     environment:
-      - GATEWAY_URL=http://gateway-api:8080
+      - GATEWAY_URL=http://host.docker.internal:8080
       - YAML_FILE=shopfloor.yaml
-    depends_on:
-      - gateway-api
+    extra_hosts:
+      - host.docker.internal:host-gateway
     command:
       - sh
       - -c
@@ -174,7 +180,7 @@ services:
         print('Warte auf Gateway-API (/healthz)...')
         while True:
             try:
-                if urllib.request.urlopen('http://gateway-api:8080/healthz', timeout=2).status == 200:
+                if urllib.request.urlopen('http://host.docker.internal:8080/healthz', timeout=2).status == 200:
                     print('Gateway ist erreichbar!')
                     break
             except Exception:
@@ -186,4 +192,3 @@ services:
         python3 register_full_shopfloor.py
     networks:
       - default
-      - tenant-net

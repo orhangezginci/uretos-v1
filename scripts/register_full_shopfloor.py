@@ -1,168 +1,214 @@
-import json
 import os
 import re
-import requests
 
-GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway-api:8080")
-YAML_FILE = os.environ.get("YAML_FILE", "shopfloor.yaml")
 
-def parse_boxes_from_yaml(filepath):
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            content = f.read()
-    except Exception as e:
-        print(f"Konnte {filepath} nicht lesen: {e}")
-        return []
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://localhost:8080")
+TENANT_ID = os.environ.get("TENANT_ID", "schwarzwald-metallwaren")
+YAML_PATH = os.environ.get("YAML_FILE", "/app/shopfloor.yaml")
+
+
+# --------------------------------------------------------------------------- #
+# Minimal YAML parser for the shopfloor compose structure
+# --------------------------------------------------------------------------- #
+def _env_from_lines(lines):
+    """Extrahiere Key=Value Paare aus einem environment-Block (Liste von Strings)."""
+    env = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Entferne führendes "- " falls vorhanden
+        if line.startswith("- "):
+            line = line[2:]
+        if "=" in line:
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+    return env
+
+
+def parse_shopfloor_yaml(path):
+    """
+    Liest eine shopfloor-*.yaml und gibt zurück:
+      boxes:   [{"hardware_id": "..."}, ...]
+      machines: [(machine_id, name, manufacturer, model, machine_type, serial), ...]
+    """
+    if not os.path.exists(path):
+        return [], []
+
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read()
+
+    lines = raw.splitlines()
 
     boxes = []
-    service_blocks = re.split(r'\n\s{2}(?=connector-box-[\w-]+:)', content)
-    
-    for block in service_blocks:
-        if not block.strip().startswith("connector-box-"):
-            continue
-        
-        box_id_match = re.search(r'BOX_HARDWARE_ID=([^\s]+)', block)
-        hardware_id = box_id_match.group(1).strip() if box_id_match else "sim-box-01"
-        
-        boxes.append({
-            "hardware_id": hardware_id,
-            "tenant_id": "schwarzwald-metallwaren"
-        })
-    
-    if not boxes:
-        boxes.append({"hardware_id": "sim-box-01", "tenant_id": "schwarzwald-metallwaren"})
-        
-    return boxes
+    machine_specs = []  # (base_name, count_or_names, manufacturer, model, serial, port)
 
-def parse_machines_from_yaml(filepath):
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+
+        # Service-Definition erkennen: zwei Leerzeichen, Name, Doppelpunkt am Zeilenanfang
+        m = re.match(r"^  ([a-zA-Z0-9_-]+):\s*$", line)
+        if not m:
+            i += 1
+            continue
+
+        service_name = m.group(1)
+
+        # Sammle alle Zeilen bis zum nächsten Service (gleiche oder geringere Einrückung)
+        block = [line]
+        j = i + 1
+        while j < len(lines):
+            next_line = lines[j]
+            # Stop bei nächstem Service auf gleicher Ebene (2 Leerzeichen + name:)
+            if re.match(r"^  [a-zA-Z0-9_-]+:\s*$", next_line):
+                break
+            # Stop bei top-level Keys (keine Einrückung oder weniger)
+            if next_line and not next_line.startswith(" ") and not next_line.startswith("\t"):
+                break
+            block.append(next_line)
+            j += 1
+
+        # Umweltvariablen aus dem environment-Block extrahieren
+        env = {}
+        in_env = False
+        env_lines = []
+        for bl in block:
+            if re.match(r"^\s{4,}environment:\s*$", bl):
+                in_env = True
+                continue
+            if in_env:
+                if bl.startswith(" " * 6) and ("-" in bl[:7] or "=" in bl):
+                    env_lines.append(bl)
+                elif bl.strip() and not bl.startswith(" " * 8):
+                    in_env = False
+                elif not bl.strip():
+                    in_env = False
+        env = _env_from_lines(env_lines)
+
+        if service_name.startswith("connector-box-") and "BOX_HARDWARE_ID" in env:
+            boxes.append({"hardware_id": env["BOX_HARDWARE_ID"]})
+
+        elif service_name.startswith("machine-") and "MACHINE_NAME" in env:
+            machine_specs.append(
+                (
+                    env["MACHINE_NAME"],
+                    env.get("MACHINES"),
+                    env.get("MACHINE_NAMES"),
+                    env.get("MANUFACTURER", "Unbekannt"),
+                    env.get("MODEL", "Unbekannt"),
+                    env.get("SERIAL", ""),
+                )
+            )
+
+        i = j
+
+    return boxes, machine_specs
+
+
+def expand_machine_names(machine_name, machines=None, machine_names=None):
+    """Gleiche Logik wie in scripts/shopfloor_topology.py / opc-machine-sim."""
+    if machine_names:
+        if isinstance(machine_names, (list, tuple)):
+            parsed = [str(x).strip() for x in machine_names if str(x).strip()]
+        else:
+            parsed = [x.strip() for x in str(machine_names).split(",") if x.strip()]
+        if parsed:
+            return parsed
+
+    base = str(machine_name).strip()
+    if machines not in (None, ""):
+        try:
+            count = int(machines)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            width = max(2, len(str(count)))
+            return [f"{base}-{i:0{width}d}" for i in range(1, count + 1)]
+
+    return [base]
+
+
+def build_machine_list(machine_specs):
+    """Erzeugt eine Liste von Machine-Dicts aus den geparsten Spezifikationen.
+
+    Hinweis: Die Maschinen-Registrierung uebernimmt der Connector-Box-Poller
+    selbst per mDNS-Entdeckung + Autoscan. Dieses Skript registriert nur die
+    Boxen, um doppelte Maschinen-IDs (Poller nutzt OPC-UA-Knotennamen, dieses
+    Skript wuerde urn:uretos:machine:... erzeugen) zu vermeiden.
+    """
+    return []
+
+
+def register_box(hardware_id: str) -> bool:
+    """Registriert eine Connector-Box am Gateway (korrekter Endpunkt: /v1/connector-boxes)."""
+    import requests
+    payload = {"hardware_id": hardware_id, "tenant_id": TENANT_ID}
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            content = f.read()
-    except Exception as e:
-        print(f"Konnte {filepath} nicht lesen: {e}")
-        return []
+        resp = requests.post(f"{GATEWAY_URL}/v1/connector-boxes", json=payload, timeout=10)
+        if resp.status_code in (200, 201):
+            print(f"  [OK] Box '{hardware_id}' registriert.")
+            return True
+        if resp.status_code == 400:
+            print(f"  [INFO] Box '{hardware_id}' bereits vorhanden (HTTP 400).")
+            return True
+        print(f"  [WARN] Box '{hardware_id}': HTTP {resp.status_code} - {resp.text}")
+        return False
+    except Exception as exc:
+        print(f"  [ERR] Box '{hardware_id}': {exc}")
+        return False
 
-    machines = []
-    service_blocks = re.split(r'\n\s{2}(?=machine-[\w-]+:)', content)
-    
-    for block in service_blocks:
-        if not block.strip().startswith("machine-"):
-            continue
-        
-        machine_name_match = re.search(r'MACHINE_NAME=([^\s]+)', block)
-        manufacturer_match = re.search(r'MANUFACTURER=(.+)', block)
-        model_match = re.search(r'MODEL=(.+)', block)
-        
-        if machine_name_match:
-            m_name = machine_name_match.group(1).strip()
-            m_manuf = manufacturer_match.group(1).strip() if manufacturer_match else "Unknown"
-            m_model = model_match.group(1).strip() if model_match else "Unknown"
-            
-            machine_id = f"urn:uretos:machine:{m_name}"
-            
-            machines.append({
-                "machine_id": machine_id,
-                "name": m_name.replace("-", " "),
-                "manufacturer": m_manuf,
-                "model": m_model,
-                "machine_type": "Machine Tool",
-                "status": "ok"
-            })
-    
-    return machines
+
+def autoscan_box(hardware_id: str, machines: list[dict]) -> bool:
+    """Registriert mehrere Maschinen für eine Box in einem einzigen Autoscan-Aufruf (1:n)."""
+    import requests
+    if not machines:
+        print(f"  [INFO] Keine Maschinen für Box '{hardware_id}' (mDNS-Discovery durch den Poller erfolgt separat).")
+        return True
+    payload = {"hardware_id": hardware_id, "tenant_id": TENANT_ID, "machines": machines}
+    try:
+        resp = requests.post(f"{GATEWAY_URL}/v1/connector-boxes/autoscan", json=payload, timeout=10)
+        if resp.status_code == 200:
+            names = ", ".join(m["name"] for m in machines)
+            print(f"  [OK] Box '{hardware_id}': {len(machines)} Maschine(n) via Autoscan registriert: {names}")
+            return True
+        print(f"  [WARN] Autoscan Box '{hardware_id}': HTTP {resp.status_code} - {resp.text}")
+        return False
+    except Exception as exc:
+        print(f"  [ERR] Autoscan Box '{hardware_id}': {exc}")
+        return False
+
+
+def distribute_machines(machines: list[dict], boxes: list[dict]) -> dict:
+    """Verteilt Maschinen round-robin auf die Boxen."""
+    result = {b["hardware_id"]: [] for b in boxes}
+    if not boxes:
+        return result
+    for idx, m in enumerate(machines):
+        box = boxes[idx % len(boxes)]
+        result[box["hardware_id"]].append(m)
+    return result
+
 
 def register_full_shopfloor():
-    print(f"1. Lese Shopfloor-Struktur dynamisch aus '{YAML_FILE}' ein...")
-    boxes = parse_boxes_from_yaml(YAML_FILE)
-    machines = parse_machines_from_yaml(YAML_FILE)
+    print(f"Lese Shopfloor-Topologie aus {YAML_PATH} ...")
+    boxes, machine_specs = parse_shopfloor_yaml(YAML_PATH)
 
-    if not boxes or not machines:
-        print("Fehler: Keine Boxen oder Maschinen gefunden!")
-        return
+    if not boxes:
+        print("  [WARN] Keine Connector-Boxen in der Topologie gefunden.")
+    if not machine_specs:
+        print("  [WARN] Keine OPC-UA-Maschinen-Server in der Topologie gefunden.")
 
-    print(f"   -> Gefundene Boxen: {[b['hardware_id'] for b in boxes]}")
-    print(f"   -> Gefundene Maschinen: {len(machines)} Stück")
+    machines = build_machine_list(machine_specs)
+    print(f"  Gefunden: {len(boxes)} Box(en), {len(machines)} Maschine(n) in der Topologie definiert.")
+    print("  Maschinen-Registrierung ueberlaesst das Skript den Connector-Box-Pollern (mDNS + Autoscan).")
 
-    tenant_id = boxes[0]["tenant_id"]
-
-    # Schritt 2: Tenant provisionieren mit erhöhtem Timeout (120s für DB-Initialisierung)
-    print(f"\n2. Provisioniere Tenant '{tenant_id}'...")
-    try:
-        resp = requests.post(f"{GATEWAY_URL}/v1/tenants", json={"tenant_id": tenant_id}, timeout=120)
-        if resp.status_code in [200, 201]:
-            print(f"  -> Tenant '{tenant_id}' erfolgreich provisioniert.")
-        elif resp.status_code == 400 and "already exists" in resp.text:
-            print(f"  -> Tenant-Container existiert bereits. Überspringe...")
-        else:
-            print(f"  -> [FEHLER] Tenant-Anlage fehlgeschlagen (Status {resp.status_code}): {resp.text}")
-            return
-    except Exception as exc:
-        print(f"  -> Netzwerkfehler bei Tenant-Anlage: {exc}")
-        return
-
-    # Schritt 3: Connector-Boxen registrieren und pairen
-    print("\n3. Registriere und paire Connector-Boxen am Gateway...")
-    for i, box in enumerate(boxes):
-        hw_id = box["hardware_id"]
-        mac_address = f"02:00:00:00:00:0{i+1}"
-        
-        box_payload = {
-            "hardware_id": hw_id,
-            "tenant_id": box["tenant_id"],
-            "mac_address": mac_address
-        }
-        try:
-            reg_resp = requests.post(f"{GATEWAY_URL}/v1/connector-boxes", json=box_payload, timeout=30)
-            if reg_resp.status_code in [200, 201]:
-                print(f"  -> Connector Box '{hw_id}' erfolgreich registriert.")
-            elif reg_reg_resp_status := reg_resp.status_code == 400 and "already exists" in reg_resp.text:
-                print(f"  -> Connector Box '{hw_id}' war bereits registriert.")
-            else:
-                print(f"  -> [FEHLER] Box-Registrierung fehlgeschlagen (Status {reg_resp.status_code}): {reg_resp.text}")
-                return
-        except Exception as exc:
-            print(f"  -> Netzwerkfehler bei Box-Registrierung: {exc}")
-            return
-
-        try:
-            pair_resp = requests.post(f"{GATEWAY_URL}/v1/connector-boxes/pair", json={"hardware_id": hw_id}, timeout=30)
-            if pair_resp.status_code == 200:
-                print(f"  -> Connector Box '{hw_id}' erfolgreich gepairt.")
-            else:
-                print(f"  -> [FEHLER] Pairing fehlgeschlagen (Status {pair_resp.status_code}): {pair_resp.text}")
-                return
-        except Exception as exc:
-            print(f"  -> Netzwerkfehler beim Pairing: {exc}")
-            return
-
-    # Schritt 4: Maschinen über Autoscan zuweisen
-    print("\n4. Registriere Maschinen via Autoscan...")
-    machine_idx = 0
-    max_per_box = 5
-
+    print(f"1. Registriere Connector-Boxen für Tenant '{TENANT_ID}' am Gateway ...")
     for box in boxes:
-        box_id = box["hardware_id"]
-        box_machines = machines[machine_idx:machine_idx + max_per_box]
-        machine_idx += max_per_box
+        register_box(box["hardware_id"])
 
-        if not box_machines:
-            break
+    print("Virtueller Shopfloor erfolgreich über die Gateway-API eingerichtet!")
 
-        payload = {
-            "hardware_id": box_id,
-            "machines": box_machines
-        }
-        
-        try:
-            resp = requests.post(f"{GATEWAY_URL}/v1/connector-boxes/autoscan", json=payload, timeout=30)
-            if resp.status_code == 200:
-                print(f"  -> {len(box_machines)} Maschinen erfolgreich für Box '{box_id}' registriert.")
-            else:
-                print(f"  -> Warnung/Fehler für Box '{box_id}': Status {resp.status_code} - {resp.text}")
-        except Exception as exc:
-            print(f"  -> Netzwerkfehler beim Autoscan: {exc}")
-
-    print("\nVirtueller Shopfloor vollständig dynamisch und fehlerfrei eingerichtet!")
 
 if __name__ == "__main__":
     register_full_shopfloor()

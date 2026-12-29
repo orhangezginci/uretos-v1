@@ -1,6 +1,5 @@
-include:
-  - shopfloor.yaml
-
+# uretOS selbst, ohne Maschinen und ohne Connector-Boxen.
+#   Connector-Box beim Kunden: connector-box.yaml    Virtueller Shopfloor (Demo): shopfloor.yaml
 services:
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
@@ -357,21 +356,6 @@ services:
     restart: unless-stopped
     depends_on:
       - docker-socket-proxy
-
-  connector-box-poller:
-    build: ./services/connector-box-poller
-    container_name: uretos-connector-box-poller
-    environment:
-      - GATEWAY_URL=http://gateway-api:8080
-      - POLL_INTERVAL_SECONDS=5
-      - TENANT_ID=test-tenant-e2e
-      - HARDWARE_ID=sim-box-01
-    networks:
-      - default
-      - tenant-net
-    restart: unless-stopped
-    depends_on:
-      - gateway-api
 
 networks:
   tenant-net:

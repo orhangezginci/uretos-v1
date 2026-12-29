@@ -1,0 +1,14 @@
+# Connector-Box: läuft beim Kunden auf der Box im Hallennetz, getrennt vom uretOS-Server.
+#   BOX_HARDWARE_ID=<ID der Box> GATEWAY_URL=http://<uretOS-Server>:8080 docker compose -f connector-box.yaml up -d
+# Die Box muss vorher in uretOS für einen Kunden angelegt sein. Sie braucht nur zwei Verbindungen: OPC UA zu den
+# Maschinen und HTTP zum Gateway. Die Demo-Boxen des virtuellen Shopfloors stehen in shopfloor.yaml.
+name: uretos-connector-box
+services:
+  connector-box:
+    build: ./services/connector-box-poller
+    environment:
+      BOX_HARDWARE_ID: ${BOX_HARDWARE_ID:?BOX_HARDWARE_ID fehlt (ID dieser Box)}
+      GATEWAY_URL: ${GATEWAY_URL:?GATEWAY_URL fehlt (Adresse des uretOS-Gateways)}
+      POLL_INTERVAL_SECONDS: 5
+    network_mode: host  # mDNS findet Maschinen nur im selben Netz (Linux; Docker Desktop leitet mDNS nicht weiter)
+    restart: unless-stopped

@@ -1,0 +1,111 @@
+# Virtueller Shopfloor: Maschinensimulatoren und Demo-Boxen. Eigenes Compose-Projekt mit eigenem Netz, uretOS
+# startet ohne ihn. Die Boxen erreichen uretOS nur über die Adresse des Gateways, wie eine echte Box in der Halle.
+#   docker compose --project-directory . -f shopfloor.yaml.2 up -d      (kompletter Demo-Start mit Kunde: ./start.sh)
+name: uretos-shopfloor
+networks:
+  default:
+    name: uretos-shopfloor
+
+services:
+  # --- CONNECTOR BOXEN (Edge-Poller) ---
+  connector-box-01:
+    build: ./services/connector-box-poller
+    container_name: uretos-connector-box-01
+    environment:
+      - GATEWAY_URL=http://host.docker.internal:8080
+      - BOX_HARDWARE_ID=sim-box-01
+      - POLL_INTERVAL_SECONDS=5
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      - default
+    restart: unless-stopped
+    depends_on:
+      shopfloor-initializer:
+        condition: service_completed_successfully
+
+  connector-box-02:
+    build: ./services/connector-box-poller
+    container_name: uretos-connector-box-02
+    environment:
+      - GATEWAY_URL=http://host.docker.internal:8080
+      - BOX_HARDWARE_ID=sim-box-02
+      - POLL_INTERVAL_SECONDS=5
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      - default
+    restart: unless-stopped
+    depends_on:
+      shopfloor-initializer:
+        condition: service_completed_successfully
+
+  # --- OPC-UA MASCHINEN-SIMULATOREN (1:n: ein Server, mehrere Maschinen) ---
+  machine-gw-01:
+    build: ./tools/opc-machine-sim
+    container_name: uretos-machine-gw-01
+    environment:
+      - MACHINES=4
+      - MACHINE_NAME=GW1-LATHE
+      - SERVER_NAME=GW1
+      - MANUFACTURER=DMG Mori
+      - MODEL=NLX 2500
+      - SERIAL=SN-GW1
+      - PORT=4850
+    ports:
+      - "4850:4850"
+    networks:
+      - default
+    restart: unless-stopped
+
+  machine-gw-02:
+    build: ./tools/opc-machine-sim
+    container_name: uretos-machine-gw-02
+    environment:
+      - MACHINES=4
+      - MACHINE_NAME=GW2-MILL
+      - SERVER_NAME=GW2
+      - MANUFACTURER=Hermle
+      - MODEL=C 42U
+      - SERIAL=SN-GW2
+      - PORT=4851
+    ports:
+      - "4851:4851"
+    networks:
+      - default
+    restart: unless-stopped
+
+  # --- SHOPFLOOR-INITIALIZER ---
+  shopfloor-initializer:
+    image: python:3.11-slim
+    container_name: uretos-shopfloor-initializer
+    volumes:
+      - ./shopfloor.yaml.2:/app/shopfloor.yaml
+      - ./scripts/register_full_shopfloor.py:/app/register_full_shopfloor.py
+    working_dir: /app
+    environment:
+      - GATEWAY_URL=http://host.docker.internal:8080
+      - YAML_FILE=shopfloor.yaml
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    command:
+      - sh
+      - -c
+      - |
+        python3 -c "
+        import time, urllib.request
+        print('Warte auf Gateway-API (/healthz)...')
+        while True:
+            try:
+                if urllib.request.urlopen('http://host.docker.internal:8080/healthz', timeout=2).status == 200:
+                    print('Gateway ist erreichbar!')
+                    break
+            except Exception:
+                pass
+            time.sleep(2)
+        "
+        echo "Installiere requests..."
+        pip install --no-cache-dir requests --quiet
+        python3 register_full_shopfloor.py
+    networks:
+      - default
