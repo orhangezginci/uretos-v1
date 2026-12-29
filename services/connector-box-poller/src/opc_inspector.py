@@ -185,10 +185,12 @@ class MachineIdentity:
     serial_unique: bool = True      # False: mehrere Maschinen im Netz melden dieselbe Seriennummer
     machine_type: Optional[str] = None
     software_version: Optional[str] = None
-    status: str = "ok"              # Initialer Status ('ok', 'warning', 'error')
+    status: Optional[str] = None    # der Scan liest keinen Status, den meldet der Telemetrie-Poller
     error_code: Optional[str] = None # Optionaler Fehlercode bei Störung
     machine_id: Optional[str] = None # Explizite Maschinen-ID (wird vom Poller gesetzt)
     endpoint_url: Optional[str] = None # OPC-UA Endpunkt (wird vom Poller gesetzt)
+    node_id: Optional[str] = None   # Knoten, an dem die Maschine gefunden wurde (nur fuer den Telemetrie-Poller)
+    node_name: Optional[str] = None # BrowseName dieses Knotens
     sources: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
 
@@ -197,6 +199,9 @@ class MachineIdentity:
 
     def get(self, f):
         return getattr(self, f)
+
+    def found_at(self, node, browse_name) -> None:
+        self.node_id, self.node_name = node.nodeid.to_string(), browse_name
 
     def set(self, f, value, source) -> bool:
         if value and not getattr(self, f):
@@ -374,6 +379,7 @@ def _stage1_standard(ctx: _Ctx, identities: list[MachineIdentity], max_machines:
         for _ns, mname, _cls, mnode in found[:max_machines]:
             ident = MachineIdentity()
             ident.set("name", mname, "stage1:machinery")
+            ident.found_at(mnode, mname)
             if global_mtype:
                 ident.set("machine_type", global_mtype, "stage1:spec")
             for spec_uri in companion_specs:
@@ -391,6 +397,7 @@ def _stage1_standard(ctx: _Ctx, identities: list[MachineIdentity], max_machines:
             for _ns, dname, _cls, dnode in found_devs[:max_machines]:
                 ident = MachineIdentity()
                 ident.set("name", dname, "stage1:di")
+                ident.found_at(dnode, dname)
                 if global_mtype:
                     ident.set("machine_type", global_mtype, "stage1:spec")
                 for spec_uri in companion_specs:
@@ -422,6 +429,7 @@ def _stage2_vendor(ctx: _Ctx, identities: list[MachineIdentity], max_machines: i
                     ident = MachineIdentity()
                     ident.set("manufacturer", prof["vendor"], src)
                     ident.set("name", name, src)
+                    ident.found_at(node, name)
                     harvest(ctx.client, node, ident, src, max_depth=3, aliases=prof["aliases"])
                     _harvest_identification_folders(ctx.client, node, ident, src, aliases=prof["aliases"])
                     identities.append(ident)
@@ -430,6 +438,7 @@ def _stage2_vendor(ctx: _Ctx, identities: list[MachineIdentity], max_machines: i
                         ident = MachineIdentity()
                         ident.set("manufacturer", prof["vendor"], src)
                         ident.set("name", dname, src)
+                        ident.found_at(dnode, dname)
                         harvest(ctx.client, dnode, ident, src, max_depth=3, aliases=prof["aliases"])
                         _harvest_identification_folders(ctx.client, dnode, ident, src, aliases=prof["aliases"])
                         identities.append(ident)
@@ -437,6 +446,7 @@ def _stage2_vendor(ctx: _Ctx, identities: list[MachineIdentity], max_machines: i
                 ident = MachineIdentity()
                 ident.set("manufacturer", prof["vendor"], src)
                 ident.set("name", name, src)
+                ident.found_at(node, name)
                 harvest(ctx.client, node, ident, src, max_depth=3, aliases=prof["aliases"])
                 _harvest_identification_folders(ctx.client, node, ident, src, aliases=prof["aliases"])
                 identities.append(ident)
@@ -476,7 +486,7 @@ def _stage3_generic(ctx: _Ctx, ident: MachineIdentity, max_depth=4, max_nodes=40
             if NAME_HINTS.search(name):
                 obj_score = score + 0.3
                 if best_obj is None or obj_score > best_obj[0]:
-                    best_obj = (obj_score, name, path)
+                    best_obj = (obj_score, name, path, node)
 
             if depth < max_depth:
                 for k in kids(c, node):
@@ -488,8 +498,11 @@ def _stage3_generic(ctx: _Ctx, ident: MachineIdentity, max_depth=4, max_nodes=40
 
     if best_obj:
         ident.set("name", best_obj[1], f"stage3:{best_obj[2]}")
-    elif ctx.top_objects() and not ident.name:
-        ident.set("name", ctx.top_objects()[0][1], "stage3:first-object")
+        ident.found_at(best_obj[3], best_obj[1])
+    elif ctx.top_objects():
+        _ns, name, _ncls, node = ctx.top_objects()[0]
+        ident.set("name", name, "stage3:first-object")
+        ident.found_at(node, name)
 
 # --------------------------------------------------------------------------- #
 # Public APIs

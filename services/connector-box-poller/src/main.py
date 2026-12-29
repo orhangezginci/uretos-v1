@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import logging
 import subprocess
@@ -30,7 +31,7 @@ for _handler in logging.root.handlers:
 
 
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway-api:8080")
-HARDWARE_ID = os.environ.get("BOX_HARDWARE_ID", os.environ.get("HARDWARE_ID", "sim-box-01"))
+HARDWARE_ID = os.environ.get("BOX_HARDWARE_ID") or os.environ.get("HARDWARE_ID")  # ohne ID startet die Box nicht
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL_SECONDS", 10))
 HARD_MAX_MACHINES = 5  # Physische Obergrenze der Box
 
@@ -50,8 +51,10 @@ class OwnedMachine:
     """Eine Maschine, die das Gateway dieser Box zugesprochen hat."""
 
     machine_id: str    # vergibt der Server; darunter laufen Telemetrie und Status
-    name: str          # OPC-Name; damit findet der Telemetrie-Poller den Maschinenknoten
+    name: str
     endpoint_url: str
+    node_id: Optional[str] = None    # wo der Scan die Maschine gefunden hat; dort liest der Telemetrie-Poller
+    node_name: Optional[str] = None  # BrowseName dieses Knotens
 
 
 class OpcUaMdnsListener(ServiceListener):
@@ -267,7 +270,7 @@ def remember(owned: dict[str, OwnedMachine], key: str, machine_id: str, m) -> No
     before = owned.get(key)
     if before and (before.machine_id, before.name) != (machine_id, m.name):
         log.info("Maschine %s (ID %s) heißt jetzt %s (ID %s).", before.name, before.machine_id, m.name, machine_id)
-    owned[key] = OwnedMachine(machine_id, m.name, m.endpoint_url)
+    owned[key] = OwnedMachine(machine_id, m.name, m.endpoint_url, m.node_id, m.node_name)
 
 
 def follow_changed_keys(owned: dict[str, OwnedMachine], discovered: dict) -> None:
@@ -344,16 +347,17 @@ def claim_new_machines(
 
 
 def worker_command(machine: OwnedMachine) -> list[str]:
-    return [
+    command = [
         "python", "telemetry_poller.py",
         "--machine", machine.machine_id,
-        "--node-name", machine.name,
+        "--node-name", machine.node_name or machine.name,
         "--endpoint", machine.endpoint_url,
     ]
+    return [*command, "--node-id", machine.node_id] if machine.node_id else command
 
 
 def run_workers(active_workers: dict[str, subprocess.Popen], machines: list[OwnedMachine]) -> None:
-    """Ein Telemetrie-Poller je Maschine. Neu gestartet wird er nach einem Absturz und bei neuem Namen oder Endpoint."""
+    """Ein Telemetrie-Poller je Maschine. Neu gestartet wird er nach einem Absturz und bei neuem Namen, Knoten oder Endpoint."""
     stop_excess_workers(active_workers, {m.machine_id for m in machines})
     for machine in machines:
         command = worker_command(machine)
@@ -369,6 +373,9 @@ def run_workers(active_workers: dict[str, subprocess.Popen], machines: list[Owne
 
 def main() -> None:
     log.info("Initialisiere uretOS Connector-Box Edge Poller...")
+    if not HARDWARE_ID:
+        log.error("BOX_HARDWARE_ID fehlt: Diese Box braucht ihre eigene ID, so wie sie in uretOS angelegt ist.")
+        sys.exit(1)
     log.info("Starte Shopfloor-Poller für Box: %s", HARDWARE_ID)
 
     zeroconf = Zeroconf()

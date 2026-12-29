@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import logging
+import math
 import os
 import re
 import time
@@ -35,7 +36,7 @@ else:
     BASE_GATEWAY_URL = _raw_gateway
 
 TELEMETRY_URL = f"{BASE_GATEWAY_URL}/v1/telemetry"
-BOX_HARDWARE_ID = os.environ.get("BOX_HARDWARE_ID", "sim-box-01")
+BOX_HARDWARE_ID = os.environ.get("BOX_HARDWARE_ID") or os.environ.get("HARDWARE_ID")
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "3.0"))
 
 # Standardnahe BrowseNames (case-insensitive), gesucht ausschliesslich unterhalb des Maschinenknotens.
@@ -88,6 +89,23 @@ def bootstrap_configuration() -> tuple[str, str]:
         time.sleep(5)
 
 
+# Antworten, die "Verbindung oder Sitzung weg" bedeuten, nicht "diesen Wert gibt es nicht"
+_CONNECTION_STATUS = {
+    getattr(ua.StatusCodes, name) for name in (
+        "BadTimeout", "BadRequestTimeout", "BadCommunicationError", "BadConnectionClosed", "BadNotConnected",
+        "BadServerNotConnected", "BadServerHalted", "BadShutdown", "BadSessionIdInvalid", "BadSessionClosed",
+        "BadSessionNotActivated", "BadSecureChannelClosed", "BadSecureChannelIdInvalid",
+        "BadTcpServerTooBusy", "BadTooManySessions", "BadOutOfMemory", "BadResourceUnavailable",
+    ) if hasattr(ua.StatusCodes, name)
+}
+
+
+def _raise_if_interrupted(exc: ua.UaStatusCodeError) -> None:
+    """Fehlende Werte sind erlaubt. Eine unterbrochene Verbindung darf aber nie wie ein fehlender Wert aussehen."""
+    if exc.code in _CONNECTION_STATUS:
+        raise exc
+
+
 async def _browse_children(node) -> list[tuple[int, str, ua.NodeClass, object]]:
     """
     Liefert (ns_index, browse_name, node_class, child) fuer alle Kinder von `node`.
@@ -100,7 +118,8 @@ async def _browse_children(node) -> list[tuple[int, str, ua.NodeClass, object]]:
         try:
             browse_name = await child.read_browse_name()
             node_class = await child.read_node_class()
-        except Exception:
+        except ua.UaStatusCodeError as exc:
+            _raise_if_interrupted(exc)
             continue
         result.append((browse_name.NamespaceIndex, browse_name.Name or "", node_class, child))
     return result
@@ -114,47 +133,68 @@ async def find_deviceset(client):
     return None
 
 
-async def resolve_machine_node(client, machine_hint: str):
+async def find_machine_nodes(client, node_id: str | None, node_name: str) -> list:
     """
-    Loest den Maschinenknoten unter Objects/DeviceSet auf.
-    Reihenfolge: 1) BrowseName == machine_hint (case-insensitive),
-                 2) genau eine Maschine unter DeviceSet -> diese (mit Warnung),
-                 3) sonst None (mehrdeutig oder nicht vorhanden).
-    Rueckgabe: (machine_name, node) oder None.
+    Knoten, unter denen die Werte der Maschine gesucht werden, der wichtigste zuerst:
+      1) der Knoten, an dem der Scan sie gefunden hat, solange er noch so heisst,
+      2) der gleichnamige Knoten unter Objects/DeviceSet, falls der Server die Maschine zusaetzlich dort fuehrt.
+    Nie eine andere Maschine: lieber keine Werte als fremde.
     """
+    nodes = []
+    if node_id:
+        node = client.get_node(node_id)
+        try:
+            found_name = (await node.read_browse_name()).Name
+        except ua.UaStatusCodeError as exc:
+            _raise_if_interrupted(exc)
+            found_name = None
+        if found_name == node_name:
+            nodes.append(node)
+
     deviceset = await find_deviceset(client)
-    if deviceset is None:
-        log.warning("Objects/DeviceSet nicht gefunden")
-        return None
+    if deviceset is not None:
+        wanted = node_name.strip().lower()
+        for _ns, name, node_class, node in await _browse_children(deviceset):
+            if node_class == ua.NodeClass.Object and name.lower() == wanted and node not in nodes:
+                nodes.append(node)
+                break
+    return nodes
 
-    candidates = [
-        (name, node)
-        for _ns, name, node_class, node in await _browse_children(deviceset)
-        if node_class == ua.NodeClass.Object
-    ]
-    if not candidates:
-        log.warning("DeviceSet enthaelt keine Maschinen")
-        return None
 
-    hint = (machine_hint or "").strip().lower()
-    for name, node in candidates:
-        if name.lower() == hint:
-            return name, node
-
-    if len(candidates) == 1:
-        log.warning(
-            "Maschine '%s' nicht unter DeviceSet gefunden, verwende die einzige vorhandene: '%s'",
-            machine_hint,
-            candidates[0][0],
-        )
-        return candidates[0]
-
-    log.warning(
-        "Maschine '%s' nicht eindeutig aufloesbar. Vorhanden: %s",
-        machine_hint,
-        [name for name, _ in candidates],
-    )
+async def first_hit(find, roots: list, names: list[str]):
+    """Sucht mit `find` unter jedem Knoten in `roots`, der erste Treffer zaehlt."""
+    for root in roots:
+        if hit := await find(root, names):
+            return hit
     return None
+
+
+async def read_optional(hit, convert):
+    """Liest einen gefundenen Wert. None, wenn es ihn nicht gibt oder er gerade nicht lesbar ist."""
+    if hit is None:
+        return None
+    try:
+        raw = _unwrap(await hit[0].read_value())
+    except ua.UaStatusCodeError as exc:
+        _raise_if_interrupted(exc)
+        if exc.code == ua.StatusCodes.BadNodeIdUnknown:
+            raise  # der Server hat seine Knoten neu aufgebaut: neu verbinden und neu suchen
+        return None
+    try:
+        return None if raw is None else convert(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _number(raw) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"not a number: {raw}")
+    return value
+
+
+def _hours(raw) -> float:
+    return round(_number(raw) / 3_600_000.0, 2)
 
 
 async def find_variable_in_subtree(root, names: list[str], max_depth: int = MAX_SEARCH_DEPTH):
@@ -173,7 +213,8 @@ async def find_variable_in_subtree(root, names: list[str], max_depth: int = MAX_
             continue
         try:
             children = await _browse_children(node)
-        except Exception:
+        except ua.UaStatusCodeError as exc:
+            _raise_if_interrupted(exc)
             continue
         for _ns, name, node_class, child in children:
             child_path = f"{path}/{name}"
@@ -211,7 +252,8 @@ async def find_state_machine_value(root, object_names: list[str], max_depth: int
             continue
         try:
             children = await _browse_children(node)
-        except Exception:
+        except ua.UaStatusCodeError as exc:
+            _raise_if_interrupted(exc)
             continue
         for _ns, name, node_class, child in children:
             child_path = f"{path}/{name}"
@@ -230,8 +272,8 @@ async def find_state_machine_value(root, object_names: list[str], max_depth: int
                 for _ns, name, node_class, child in await _browse_children(obj):
                     if node_class == ua.NodeClass.Variable and name.lower() == "currentstate":
                         return child, f"{path}/{name}"
-            except Exception:
-                pass
+            except ua.UaStatusCodeError as exc:
+                _raise_if_interrupted(exc)
         if lname in variables_found:
             return variables_found[lname]
     return None
@@ -261,16 +303,16 @@ def _unwrap(raw_val):
     return raw_val
 
 
-def normalize_device_health(raw_val) -> tuple[str, str | None]:
+def normalize_device_health(raw_val) -> tuple[str | None, str | None]:
     """
     Bildet einen DI-DeviceHealth-Wert exakt auf (status, error_code) ab.
     Akzeptiert Enum-Integer (0..4), Enum-Namen in gaengiger Schreibweise
     ('CHECK_FUNCTION', 'CheckFunction', ...) sowie LocalizedText.
-    Unbekannte Werte -> ("warning", "UNKNOWN_DEVICE_HEALTH_<wert>").
+    Unbekannte Werte -> ("warning", "UNKNOWN_DEVICE_HEALTH_<wert>"), kein Wert -> (None, None).
     """
     raw = _unwrap(raw_val)
     if raw is None:
-        return "ok", None
+        return None, None
 
     code: int | None = None
     if isinstance(raw, bool):
@@ -289,9 +331,10 @@ def normalize_device_health(raw_val) -> tuple[str, str | None]:
     return "warning", f"UNKNOWN_DEVICE_HEALTH_{raw}"
 
 
-def normalize_machine_status(raw_val, device_health: bool = False) -> tuple[str, str | None]:
+def normalize_machine_status(raw_val, device_health: bool = False) -> tuple[str | None, str | None]:
     """
-    Bildet Status-Werte auf (status, error_code) ab. status in {"ok", "warning", "error"}.
+    Bildet Status-Werte auf (status, error_code) ab. status in {"ok", "warning", "error"},
+    oder None, wenn die Maschine keinen Status meldet: "unbekannt" ist nicht "ok".
 
     device_health=True : Wert stammt von einem DI-DeviceHealth-Knoten (Enum 0..4, siehe oben).
     device_health=False: generischer Fallback fuer herstellerspezifische Status-Knoten (String-Heuristik;
@@ -301,13 +344,13 @@ def normalize_machine_status(raw_val, device_health: bool = False) -> tuple[str,
         return normalize_device_health(raw_val)
 
     raw_val = _unwrap(raw_val)
-    if raw_val is None:
-        return "ok", None
+    if raw_val is None or not str(raw_val).strip():
+        return None, None
 
     text = str(raw_val).strip()
     lower = text.lower()
 
-    if lower in ("", "ok", "normal", "good", "0"):
+    if lower in ("ok", "normal", "good", "0"):
         return "ok", None
 
     if lower in (
@@ -334,7 +377,7 @@ def send_telemetry(
     tenant_id: str,
     box_id: str,
     machine_id: str,
-    temp_val: float,
+    temp_val: float | None = None,
     parts_val: int | None = None,
     spindle_rotating: bool | None = None,
     operation_hours: float | None = None,
@@ -344,9 +387,10 @@ def send_telemetry(
     status: str | None = None,
     error_code: str | None = None,
 ) -> None:
-    telemetry_data: dict[str, object] = {
-        "temperature": float(temp_val),
-    }
+    """Sendet, was die Maschine liefert. Fehlende Werte fehlen auch in der Nachricht."""
+    telemetry_data: dict[str, object] = {}
+    if temp_val is not None:
+        telemetry_data["temperature"] = float(temp_val)
     if parts_val is not None:
         telemetry_data["parts_produced"] = int(parts_val)
     if spindle_rotating is not None:
@@ -363,6 +407,10 @@ def send_telemetry(
         telemetry_data["status"] = status
     if error_code:
         telemetry_data["error_code"] = error_code
+
+    if not telemetry_data:
+        log.warning("Maschine %s liefert gerade keinen lesbaren Wert, nichts gesendet", machine_id)
+        return
 
     payload = {
         "tenant_id": tenant_id,
@@ -405,10 +453,10 @@ def send_status_update(
     return True
 
 
-async def poll_loop(tenant_id: str, box_id: str, machine_id: str, node_name: str, opc_endpoint: str):
+async def poll_loop(
+    tenant_id: str, box_id: str, machine_id: str, node_name: str, opc_endpoint: str, node_id: str | None = None
+):
     last_reported_status_key: tuple[str, str | None] | None = None
-    last_reported_item_state: str | None = None
-    last_reported_op_mode: str | None = None
 
     while True:
         client = Client(url=opc_endpoint)
@@ -416,93 +464,48 @@ async def poll_loop(tenant_id: str, box_id: str, machine_id: str, node_name: str
             async with client:
                 log.info("Verbunden mit OPC-UA Server für Maschine %s bei %s", machine_id, opc_endpoint)
 
-                machine = await resolve_machine_node(client, node_name)
-                if not machine:
+                roots = await find_machine_nodes(client, node_id, node_name)
+                if not roots:
                     log.warning("Maschinenknoten %s (ID %s) nicht gefunden! Suche erneut in 5s...", node_name, machine_id)
                     await asyncio.sleep(5)
                     continue
-                machine_name, machine_node = machine
 
-                temp_hit = await find_variable_in_subtree(machine_node, TEMP_NODE_NAMES)
-                status_hit = await find_variable_in_subtree(
-                    machine_node, HEALTH_NODE_NAMES + STATUS_FALLBACK_NAMES
-                )
-                parts_hit = await find_variable_in_subtree(machine_node, PARTS_NODE_NAMES)
-                spindle_hit = await find_variable_in_subtree(machine_node, SPINDLE_ROTATING_NAMES)
-                op_dur_hit = await find_variable_in_subtree(machine_node, OPERATION_DURATION_NAMES)
-                pwr_dur_hit = await find_variable_in_subtree(machine_node, POWER_ON_DURATION_NAMES)
-                item_state_hit = await find_state_machine_value(machine_node, MACHINERY_ITEM_STATE_NAMES)
-                op_mode_hit = await find_state_machine_value(machine_node, MACHINERY_OPERATION_MODE_NAMES)
+                # Jeder Wert ist optional: gelesen wird, was diese Maschine hat
+                temp = await first_hit(find_variable_in_subtree, roots, TEMP_NODE_NAMES)
+                health = await first_hit(find_variable_in_subtree, roots, HEALTH_NODE_NAMES)
+                status = health or await first_hit(find_variable_in_subtree, roots, STATUS_FALLBACK_NAMES)
+                parts = await first_hit(find_variable_in_subtree, roots, PARTS_NODE_NAMES)
+                spindle = await first_hit(find_variable_in_subtree, roots, SPINDLE_ROTATING_NAMES)
+                operation = await first_hit(find_variable_in_subtree, roots, OPERATION_DURATION_NAMES)
+                power_on = await first_hit(find_variable_in_subtree, roots, POWER_ON_DURATION_NAMES)
+                item_state = await first_hit(find_state_machine_value, roots, MACHINERY_ITEM_STATE_NAMES)
+                op_mode = await first_hit(find_state_machine_value, roots, MACHINERY_OPERATION_MODE_NAMES)
 
-                temp_node = temp_hit[0] if temp_hit else None
-                status_node = status_hit[0] if status_hit else None
-                parts_node = parts_hit[0] if parts_hit else None
-                spindle_node = spindle_hit[0] if spindle_hit else None
-                op_dur_node = op_dur_hit[0] if op_dur_hit else None
-                pwr_dur_node = pwr_dur_hit[0] if pwr_dur_hit else None
-                item_state_node = item_state_hit[0] if item_state_hit else None
-                op_mode_node = op_mode_hit[0] if op_mode_hit else None
-                is_device_health = bool(status_hit and status_hit[1].lower().endswith("/devicehealth"))
-
-                if not temp_node:
-                    log.warning(
-                        "Temperatur-Knoten unter DeviceSet/%s nicht gefunden! Suche erneut in 5s...",
-                        machine_name,
-                    )
+                hits = {
+                    "Temp": temp, "Status": status, "Teile": parts, "Spindel": spindle, "Betriebsstunden": operation,
+                    "Einschaltdauer": power_on, "ItemState": item_state, "OpMode": op_mode,
+                }
+                if not any(hits.values()):
+                    log.warning("Maschine %s (ID %s) hat keinen bekannten Wert. Suche erneut in 5s...", node_name, machine_id)
                     await asyncio.sleep(5)
                     continue
-
                 log.info(
-                    "Gebunden fuer %s an DeviceSet/%s (Temp: %s | Status/Health: %s | Teile: %s | Spindel: %s | ItemState: %s | OpMode: %s)",
+                    "Gebunden für %s an %s (%s)",
                     machine_id,
-                    machine_name,
-                    temp_hit[1],
-                    status_hit[1] if status_hit else "nein -> default ok",
-                    parts_hit[1] if parts_hit else "nein",
-                    spindle_hit[1] if spindle_hit else "nein",
-                    item_state_hit[1] if item_state_hit else "nein",
-                    op_mode_hit[1] if op_mode_hit else "nein",
+                    node_name,
+                    " | ".join(f"{label}: {hit[1] if hit else 'nein'}" for label, hit in hits.items()),
                 )
 
                 while True:
                     try:
-                        temp_val = float(await temp_node.read_value())
-                        raw_status = await status_node.read_value() if status_node else "ok"
+                        temp_val = await read_optional(temp, _number)
                         mapped_status, error_code = normalize_machine_status(
-                            raw_status, device_health=is_device_health
+                            await read_optional(status, lambda raw: raw), device_health=bool(health)
                         )
-
-                        parts_val = int(await parts_node.read_value()) if parts_node else None
-                        spindle_rotating = bool(await spindle_node.read_value()) if spindle_node else None
-                        op_hours = (
-                            round(float(await op_dur_node.read_value()) / 3_600_000.0, 2)
-                            if op_dur_node
-                            else None
-                        )
-                        pwr_hours = (
-                            round(float(await pwr_dur_node.read_value()) / 3_600_000.0, 2)
-                            if pwr_dur_node
-                            else None
-                        )
-                        raw_item_state = (
-                            _unwrap(await item_state_node.read_value()) if item_state_node else None
-                        )
-                        raw_op_mode = _unwrap(await op_mode_node.read_value()) if op_mode_node else None
-                        machinery_item_state = (
-                            str(raw_item_state).strip() if raw_item_state is not None else None
-                        )
-                        machinery_operation_mode = (
-                            str(raw_op_mode).strip() if raw_op_mode is not None else None
-                        )
-
-                        # ItemState / OpMode immer mitliefern (wie Status), damit
-                        # der Live-Cache und die Historie nie überschrieben werden mit null.
-                        send_item_state = machinery_item_state
-                        send_op_mode = machinery_operation_mode
-                        if machinery_item_state != last_reported_item_state:
-                            last_reported_item_state = machinery_item_state
-                        if machinery_operation_mode != last_reported_op_mode:
-                            last_reported_op_mode = machinery_operation_mode
+                        parts_val = await read_optional(parts, lambda raw: int(_number(raw)))
+                        spindle_rotating = await read_optional(spindle, bool)
+                        machinery_item_state = await read_optional(item_state, lambda raw: str(raw).strip())
+                        machinery_operation_mode = await read_optional(op_mode, lambda raw: str(raw).strip())
 
                         # 1. Messwerte an /v1/telemetry senden
                         send_telemetry(
@@ -512,17 +515,17 @@ async def poll_loop(tenant_id: str, box_id: str, machine_id: str, node_name: str
                             temp_val,
                             parts_val=parts_val,
                             spindle_rotating=spindle_rotating,
-                            operation_hours=op_hours,
-                            power_on_hours=pwr_hours,
-                            machinery_item_state=send_item_state,
-                            machinery_operation_mode=send_op_mode,
+                            operation_hours=await read_optional(operation, _hours),
+                            power_on_hours=await read_optional(power_on, _hours),
+                            machinery_item_state=machinery_item_state,
+                            machinery_operation_mode=machinery_operation_mode,
                             status=mapped_status,
                             error_code=error_code,
                         )
 
                         # 2. Statuswechsel nur bei Änderung an PATCH /v1/machines/<id>/status melden
                         status_key = (mapped_status, error_code)
-                        if status_key != last_reported_status_key:
+                        if mapped_status and status_key != last_reported_status_key:
                             if send_status_update(tenant_id, machine_id, mapped_status, error_code):
                                 last_reported_status_key = status_key
                                 log.info(
@@ -533,10 +536,10 @@ async def poll_loop(tenant_id: str, box_id: str, machine_id: str, node_name: str
                                 )
 
                         log.info(
-                            "Telemetrie gesendet [%s] -> Temp: %.1f °C | Status: %s | Teile: %s | Spindel: %s | State: %s | Mode: %s",
+                            "Telemetrie gesendet [%s] -> Temp: %s | Status: %s | Teile: %s | Spindel: %s | State: %s | Mode: %s",
                             machine_id,
-                            temp_val,
-                            mapped_status,
+                            f"{temp_val:.1f} °C" if temp_val is not None else "-",
+                            mapped_status or "-",
                             parts_val if parts_val is not None else "-",
                             spindle_rotating if spindle_rotating is not None else "-",
                             machinery_item_state or "-",
@@ -558,9 +561,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="uretOS Telemetry Poller")
     parser.add_argument("--machine", required=True, help="Machine ID, wie vom Server vergeben")
     parser.add_argument("--node-name", help="Name des Maschinenknotens in OPC-UA (Standard: Machine ID)")
+    parser.add_argument("--node-id", help="Knoten, an dem der Scan die Maschine gefunden hat")
     parser.add_argument("--endpoint", required=True, help="OPC-UA Endpoint URL")
     args = parser.parse_args()
 
+    if not BOX_HARDWARE_ID:
+        log.error("BOX_HARDWARE_ID fehlt: Diese Box braucht ihre eigene ID, so wie sie in uretOS angelegt ist.")
+        raise SystemExit(1)
+
     log.info("Initialisiere uretOS Telemetrie-Poller für Maschine %s bei %s", args.machine, args.endpoint)
     tenant_id, box_id = bootstrap_configuration()
-    asyncio.run(poll_loop(tenant_id, box_id, args.machine, args.node_name or args.machine, args.endpoint))
+    asyncio.run(poll_loop(tenant_id, box_id, args.machine, args.node_name or args.machine, args.endpoint, args.node_id))
