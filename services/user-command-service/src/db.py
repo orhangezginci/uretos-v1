@@ -17,13 +17,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, TypeVar
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from models import SYSTEM_ROLES, TENANT_ROLES, Base, SystemUserModel, TenantUserModel
-from user_rules import UserRejected, validate_new_user, validate_password, validate_update
+from models import (SYSTEM_ROLES, TENANT_ROLES, Base, SystemSessionModel, SystemUserModel, TenantSessionModel,
+                    TenantUserModel)
+from user_rules import (UserRejected, validate_first_admin, validate_new_user, validate_password, validate_secret_hash,
+                        validate_session, validate_update)
 
 log = logging.getLogger("user-command-service.db")
 
@@ -51,14 +53,14 @@ class TenantNotFound(RuntimeError):
 
 
 def init_db() -> None:
-    """Creates `system_users`. Tenant tables are created on first use."""
-    Base.metadata.create_all(bind=_system_engine, tables=[SystemUserModel.__table__])
+    """Creates the tables of the super_admins. Tenant tables are created on first use."""
+    Base.metadata.create_all(bind=_system_engine, tables=[SystemUserModel.__table__, SystemSessionModel.__table__])
 
 
 def _ensure_tenant_schema(engine: Engine, tenant_id: str) -> None:
     for attempt in range(1, SCHEMA_RETRY_ATTEMPTS + 1):
         try:
-            Base.metadata.create_all(bind=engine, tables=[TenantUserModel.__table__])
+            Base.metadata.create_all(bind=engine, tables=[TenantUserModel.__table__, TenantSessionModel.__table__])
             return
         except OperationalError:
             if attempt == SCHEMA_RETRY_ATTEMPTS:
@@ -125,6 +127,10 @@ def _model(tenant_id: str):
     return SystemUserModel if tenant_id == SYSTEM_TENANT else TenantUserModel
 
 
+def _session_model(tenant_id: str):
+    return SystemSessionModel if tenant_id == SYSTEM_TENANT else TenantSessionModel
+
+
 def _roles(tenant_id: str) -> tuple:
     return SYSTEM_ROLES if tenant_id == SYSTEM_TENANT else TENANT_ROLES
 
@@ -163,10 +169,22 @@ def _check_email_is_free(db: Session, tenant_id: str, email: str, user_id: str) 
         raise UserRejected("email_taken", "A user with this e-mail already exists.")
 
 
-def _change_user(engine: Engine, tenant_id: str, user_id: str, changes: dict) -> dict:
+def _lock_users(db: Session) -> None:
+    """Two admins removing each other at the same moment must not both succeed."""
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext('uretos.users'))"))
+
+
+def _end_sessions(db: Session, tenant_id: str, user_id: str, keep_session_id: str | None = None) -> None:
+    model = _session_model(tenant_id)
+    statement = delete(model).where(model.user_id == user_id)
+    if keep_session_id is not None:
+        statement = statement.where(model.session_id != keep_session_id)
+    db.execute(statement)
+
+
+def _change_user(engine: Engine, tenant_id: str, user_id: str, changes: dict, keep_session_id: str | None = None) -> dict:
     with Session(engine) as db:  # one transaction: lock, change, check
-        # Two admins removing each other at the same moment must not both succeed.
-        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('uretos.users'))"))
+        _lock_users(db)
         user = _get_user(db, tenant_id, user_id, changes.get("archived_at"))
         if "email" in changes:
             _check_email_is_free(db, tenant_id, changes["email"], user_id)
@@ -175,8 +193,10 @@ def _change_user(engine: Engine, tenant_id: str, user_id: str, changes: dict) ->
             setattr(user, field, value)
         if was_admin and not _is_working_admin(user, _roles(tenant_id)[0]):
             _check_admin_left(db, tenant_id)  # raising here rolls the change back
+        if "password_hash" in changes or user.status != "active" or user.archived_at is not None:
+            _end_sessions(db, tenant_id, user_id, keep_session_id)
         db.commit()
-        return _public(user)
+        return {"user": _public(user)}
 
 
 def _insert_user(engine: Engine, tenant_id: str, user_id: str, fields: dict) -> dict:
@@ -189,12 +209,54 @@ def _insert_user(engine: Engine, tenant_id: str, user_id: str, fields: dict) -> 
             user = model(user_id=user_id, **owner, **fields)
             db.add(user)
             db.commit()
-        return _public(user)
+        return {"user": _public(user)}
+
+
+def _insert_first_admin(engine: Engine, tenant_id: str, user_id: str, fields: dict) -> dict:
+    model = _model(tenant_id)
+    with Session(engine) as db:  # one transaction: two PCs at once must not both create the first admin
+        _lock_users(db)
+        user = db.get(model, user_id)  # already there if a retry follows a successful commit
+        if user is None:
+            if db.scalar(select(model.user_id).limit(1)) is not None:
+                raise UserRejected("users_exist", "The first admin has already been created.")
+            owner = {} if tenant_id == SYSTEM_TENANT else {"tenant_id": tenant_id}
+            user = model(user_id=user_id, role=_roles(tenant_id)[0], **owner, **fields)
+            db.add(user)
+            db.commit()
+        return {"user": _public(user)}
+
+
+def _insert_session(engine: Engine, tenant_id: str, user_id: str, session_id: str, fields: dict) -> dict:
+    model = _session_model(tenant_id)
+    with Session(engine) as db:
+        _lock_users(db)  # the user must not be blocked between the check and the new session
+        session = db.get(model, session_id)  # already there if a retry follows a successful commit
+        if session is None:
+            if _get_user(db, tenant_id, user_id).status != "active":
+                raise UserRejected("user_blocked", "This user is blocked.")
+            db.execute(delete(model).where(model.expires_at < datetime.now(timezone.utc)))
+            db.add(model(session_id=session_id, user_id=user_id, **fields))
+            db.commit()
+        return {"session": {"session_id": session_id, "user_id": user_id}}
+
+
+def _delete_session(engine: Engine, tenant_id: str, secret_hash: str) -> dict:
+    model = _session_model(tenant_id)
+    with Session(engine) as db:
+        session = db.scalar(select(model).where(model.secret_hash == secret_hash))
+        if session is None:
+            raise UserRejected("session_not_found", "Session not found.")
+        ended = {"session_id": session.session_id, "user_id": session.user_id}
+        db.delete(session)
+        db.commit()
+        return {"session": ended}
 
 
 def _run(tenant_id: str, action: str, operation: Callable[[], dict]) -> tuple[dict | None, str | None, str | None]:
-    """-> (user, error_reason, error_code). error_code: invalid_user, email_taken, user_not_found,
-    last_admin, tenant_not_found, tenant_db_unreachable, internal_error."""
+    """-> ({"user": ...} or {"session": ...}, error_reason, error_code). error_code: invalid_user, email_taken,
+    user_not_found, user_blocked, users_exist, last_admin, session_not_found, tenant_not_found,
+    tenant_db_unreachable, internal_error."""
     try:
         return operation(), None, None
 
@@ -228,6 +290,15 @@ def create_user(tenant_id: str, data: dict):
     return _run(tenant_id, "Creating a user", operation)
 
 
+def create_first_admin(tenant_id: str, data: dict):
+    """Only works while there is no user at all."""
+    def operation() -> dict:
+        fields = validate_first_admin(data)
+        user_id = f"US-{uuid.uuid4().hex[:12].upper()}"
+        return run_in_scope(tenant_id, lambda engine: _insert_first_admin(engine, tenant_id, user_id, fields))
+    return _run(tenant_id, "Creating the first admin", operation)
+
+
 def update_user(tenant_id: str, user_id: str, data: dict):
     def operation() -> dict:
         changes = validate_update(data, _roles(tenant_id))
@@ -237,8 +308,8 @@ def update_user(tenant_id: str, user_id: str, data: dict):
 
 def set_password(tenant_id: str, user_id: str, data: dict):
     def operation() -> dict:
-        changes = validate_password(data)
-        return run_in_scope(tenant_id, lambda engine: _change_user(engine, tenant_id, user_id, changes))
+        changes, keep = validate_password(data), data.get("keep_session_id")
+        return run_in_scope(tenant_id, lambda engine: _change_user(engine, tenant_id, user_id, changes, keep))
     return _run(tenant_id, "Setting a password", operation)
 
 
@@ -250,3 +321,21 @@ def archive_user(tenant_id: str, user_id: str, data: dict):
         changes = {"archived_at": datetime.now(timezone.utc)}
         return run_in_scope(tenant_id, lambda engine: _change_user(engine, tenant_id, user_id, changes))
     return _run(tenant_id, "Deleting a user", operation)
+
+
+def start_session(tenant_id: str, user_id: str, data: dict):
+    """The sender has checked the password."""
+    def operation() -> dict:
+        fields = validate_session(data)
+        session_id = str(uuid.uuid4())
+        return run_in_scope(tenant_id, lambda engine: _insert_session(engine, tenant_id, user_id, session_id, fields))
+    return _run(tenant_id, "Starting a session", operation)
+
+
+def end_session(tenant_id: str, data: dict):
+    def operation() -> dict:
+        if set(data) != {"secret_hash"}:
+            raise UserRejected("invalid_user", "Exactly 'secret_hash' is required.")
+        secret_hash = validate_secret_hash(data["secret_hash"])
+        return run_in_scope(tenant_id, lambda engine: _delete_session(engine, tenant_id, secret_hash))
+    return _run(tenant_id, "Ending a session", operation)

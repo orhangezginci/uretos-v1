@@ -1,0 +1,5 @@
+flask==3.0.3
+pika==1.4.4
+jsonschema==4.23.0
+pyjwt==2.15.1
+argon2-cffi==25.1.0

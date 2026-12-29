@@ -255,6 +255,31 @@ services:
       - tenant-net
     restart: unless-stopped
 
+  auth-api:
+    build: ./services/auth-api
+    container_name: uretos-auth-api
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: "amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/"
+      # The addresses of the browser modules that use the login
+      AUTH_ALLOWED_ORIGINS: "${AUTH_ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost:3002}"
+      # Without HTTPS browsers would drop the cookies. Must be "true" as soon as uretOS runs with HTTPS.
+      AUTH_COOKIE_SECURE: "${AUTH_COOKIE_SECURE:-false}"
+    volumes:
+      - auth-data:/data   # the key that signs the session JWTs, created on the first start
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.auth-api.rule=PathPrefix(`/api/v1/auth`)"
+      - "traefik.http.routers.auth-api.entrypoints=web"
+      - "traefik.http.services.auth-api.loadbalancer.server.port=8080"
+      - "traefik.docker.network=uretos-tenant-net"
+    networks:
+      - default
+      - tenant-net
+    restart: unless-stopped
+
   user-command-service:
     build: ./services/user-command-service
     container_name: uretos-user-command-service
@@ -422,4 +447,5 @@ networks:
     driver: bridge
 
 volumes:
+  auth-data:
   system-postgres-data:

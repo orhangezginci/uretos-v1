@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Callable, TypeVar
 
 from sqlalchemy import create_engine, inspect, select, text
@@ -16,7 +17,7 @@ from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from models import SystemUserModel, TenantUserModel
+from models import SystemSessionModel, SystemUserModel, TenantSessionModel, TenantUserModel
 
 log = logging.getLogger("user-query-service.db")
 
@@ -101,3 +102,26 @@ def read_credentials(tenant_id: str, email: str) -> dict | None:
     fields = _PUBLIC_FIELDS + ("password_hash",)
     users = _run(tenant_id, lambda engine: _select(engine, tenant_id, fields, email.strip().lower()))
     return users[0] if users else None
+
+
+def _select_session(engine: Engine, tenant_id: str, secret_hash: str) -> dict | None:
+    system = tenant_id == SYSTEM_TENANT
+    session, user = (SystemSessionModel, SystemUserModel) if system else (TenantSessionModel, TenantUserModel)
+    if not inspect(engine).has_table(session.__tablename__):
+        return None
+    statement = select(session, user).join(user, user.user_id == session.user_id).where(
+        session.secret_hash == secret_hash, session.expires_at > datetime.now(timezone.utc),
+        user.status == "active", user.archived_at.is_(None))
+    with Session(engine) as db:
+        row = db.execute(statement).first()
+        return row and {
+            "session_id": row[0].session_id,
+            "workplace_id": row[0].workplace_id,
+            "expires_at": row[0].expires_at.isoformat(),
+            "user": {field: getattr(row[1], field) for field in _PUBLIC_FIELDS},
+        }
+
+
+def read_session(tenant_id: str, secret_hash: str) -> dict | None:
+    """The running session with its user as they are NOW, or None if either is no longer valid."""
+    return _run(tenant_id, lambda engine: _select_session(engine, tenant_id, secret_hash))

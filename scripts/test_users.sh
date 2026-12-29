@@ -3,13 +3,14 @@
 # on a throwaway RabbitMQ and throwaway databases, without any connection to the running uretOS.
 #   docker compose build user-command-service user-query-service && scripts/test_users.sh
 set -euo pipefail
-SERVICE="${SERVICE:-user}"
+SERVICE="${SERVICE:-user}"  # several are possible: "user licence"
+WITH_AUTH_API="${WITH_AUTH_API:-}"  # not empty: also start auth-api and run the test in its image
 TEST="${TEST:-test_users.py}"
 SECRETS="${SECRETS:-argon2id\$|c2FsdHNhbHRzYWx0|plain-secret|@firma-a}"  # must not show up in any log
 cd "$(dirname "$0")/.."
 NAME="uretos-test-users-$$"
 cleanup() {
-  docker rm -fv "$NAME-command" "$NAME-query" "$NAME-rabbitmq" "$NAME-db" >/dev/null 2>&1 || true
+  docker ps -aq --filter "name=^$NAME-" | xargs docker rm -fv >/dev/null 2>&1 || true
   docker network rm "$NAME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -35,22 +36,34 @@ INSERT INTO tenants VALUES ('firma-a', '$NAME-db', 5432, 'postgres', 'test', 'fi
 SQL
 RABBIT="amqp://test:test@$NAME-rabbitmq:5672/"
 DB="postgresql+psycopg://postgres:test@$NAME-db:5432"
-for side in command query; do
-  docker run -d --name "$NAME-$side" --network "$NAME" -e RABBITMQ_URL="$RABBIT" -e SYSTEM_DB_URL="$DB/system_db" \
-    "uretos-v1-$SERVICE-$side-service" >/dev/null
+containers=("$NAME-db")
+for service in $SERVICE; do
+  for side in command query; do
+    docker run -d --name "$NAME-$service-$side" --network "$NAME" -e RABBITMQ_URL="$RABBIT" \
+      -e SYSTEM_DB_URL="$DB/system_db" "uretos-v1-$service-$side-service" >/dev/null
+    containers+=("$NAME-$service-$side")
+  done
 done
+image="uretos-v1-${SERVICE%% *}-command-service"; code=/app/src
+if [ -n "$WITH_AUTH_API" ]; then
+  image=uretos-v1-auth-api; code=/app/app
+  export AUTH_JWT_SECRET="test-signing-key-test-signing-key-$$"
+  docker run -d --name "$NAME-auth" --network "$NAME" -e RABBITMQ_URL="$RABBIT" -e AUTH_JWT_SECRET \
+    -e AUTH_ALLOWED_ORIGINS=http://shell.test "$image" >/dev/null
+  containers+=("$NAME-auth")
+fi
 sleep 4
 result=0
 docker run --rm -i --network "$NAME" -e PYTHONDONTWRITEBYTECODE=1 -e RABBITMQ_URL="$RABBIT" -e TEST_DB="$DB" \
-  -v "$PWD/contracts/activation_key.py:/app/src/activation_key.py:ro" \
-  "uretos-v1-$SERVICE-command-service" python - < "scripts/$TEST" || result=1
+  -e AUTH_JWT_SECRET -e AUTH_HOST="$NAME-auth" -v "$PWD/contracts/activation_key.py:$code/activation_key.py:ro" \
+  "$image" python - < "scripts/$TEST" || result=1
 
-logs="$(docker logs "$NAME-command" 2>&1; docker logs "$NAME-query" 2>&1; docker logs "$NAME-db" 2>&1)"
+logs="$(for container in "${containers[@]}"; do docker logs "$container" 2>&1; done)"
 if grep -qE "$SECRETS" <<<"$logs"; then
   echo "FAIL  a secret or hash is in the logs"; result=1
 else
   echo "PASS  no secret and no hash in the logs"
 fi
 [ "$result" = 0 ] || grep -E "$SECRETS" <<<"$logs" | cut -c1-160 | head -5
-[ "$result" = 0 ] || { echo "--- service logs"; docker logs "$NAME-command" 2>&1 | grep -v pika | tail -20; }
+[ "$result" = 0 ] || { echo "--- service logs"; grep -viE "pika|LOG: " <<<"$logs" | tail -30; }
 exit "$result"

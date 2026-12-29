@@ -30,3 +30,19 @@ class SystemUserModel(_UserColumns, Base):
     """super_admin accounts, in system_db."""
 
     __tablename__ = "system_users"
+
+
+class _SessionColumns:
+    session_id = Column(String(36), primary_key=True)
+    user_id = Column(String(36), nullable=False)
+    secret_hash = Column(String(64), nullable=False)
+    workplace_id = Column(String(36))
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class TenantSessionModel(_SessionColumns, Base):
+    __tablename__ = "user_sessions"
+
+
+class SystemSessionModel(_SessionColumns, Base):
+    __tablename__ = "system_user_sessions"

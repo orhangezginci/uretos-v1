@@ -5,6 +5,7 @@ Answers user queries via Direct-Reply-To, like crew-query-service:
 
   uretos.user.query.list          data: {"tenant_id": ...}               -> {"users": [...]}
   uretos.user.query.credentials   data: {"tenant_id": ..., "email": ...} -> {"user": {...} | null}
+  uretos.user.query.session       data: {"tenant_id": ..., "secret_hash": ...} -> {"session": {...} | null}
 
 tenant_id 'system' means the super_admin accounts. Only the credentials reply contains the password
 hash. It is meant for the login check and must never be passed on to a client. Errors are reported
@@ -19,7 +20,7 @@ import os
 import pika
 
 from cloudevents import build_envelope
-from db import TenantNotFound, read_credentials, read_users
+from db import TenantNotFound, read_credentials, read_session, read_users
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("user-query-service")
@@ -31,16 +32,18 @@ SOURCE = "uretos/services/user-query-service"
 
 QUERY_LIST = "uretos.user.query.list"
 QUERY_CREDENTIALS = "uretos.user.query.credentials"
+QUERY_SESSION = "uretos.user.query.session"
+
+# query -> what the reply holds if there is nothing to report
+EMPTY = {QUERY_LIST: {"users": []}, QUERY_CREDENTIALS: {"user": None}, QUERY_SESSION: {"session": None}}
 
 
 def run_query(event_type: str, data: dict) -> dict:
-    """-> {"users": [...]} or {"user": ...}; on failure empty, with "error_code" and "error"."""
-    empty = {"user": None} if event_type == QUERY_CREDENTIALS else {"users": []}
-
+    """-> the reply data; on failure empty, with "error_code" and "error"."""
     def failed(code: str, error: str) -> dict:
-        return {**empty, "error_code": code, "error": error}
+        return {**EMPTY.get(event_type, {}), "error_code": code, "error": error}
 
-    if event_type not in (QUERY_LIST, QUERY_CREDENTIALS):
+    if event_type not in EMPTY:
         return failed("unsupported_query", f"Unsupported query '{event_type}'")
     tenant_id = data.get("tenant_id")
     if not isinstance(tenant_id, str) or not tenant_id:
@@ -49,6 +52,11 @@ def run_query(event_type: str, data: dict) -> dict:
     try:
         if event_type == QUERY_LIST:
             return {"users": read_users(tenant_id)}
+        if event_type == QUERY_SESSION:
+            secret_hash = data.get("secret_hash")
+            if not isinstance(secret_hash, str) or not secret_hash:
+                return failed("secret_hash_required", "secret_hash is required")
+            return {"session": read_session(tenant_id, secret_hash)}
         email = data.get("email")
         if not isinstance(email, str) or not email.strip():
             return failed("email_required", "email is required")
@@ -100,7 +108,7 @@ def main():
 
     channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
     channel.queue_declare(queue=QUEUE_NAME, durable=True)
-    for query in (QUERY_LIST, QUERY_CREDENTIALS):
+    for query in EMPTY:
         channel.queue_bind(queue=QUEUE_NAME, exchange=EXCHANGE, routing_key=query)
 
     channel.basic_qos(prefetch_count=1)
