@@ -155,11 +155,21 @@ def _check_admin_left(db: Session, tenant_id: str) -> None:
         raise UserRejected("last_admin", f"At least one active {admin_role} must remain.")
 
 
+def _check_email_is_free(db: Session, tenant_id: str, email: str, user_id: str) -> None:
+    """Asked first, because PostgreSQL writes the e-mail to its log when the unique rule rejects it."""
+    model = _model(tenant_id)
+    if db.scalar(select(model.user_id).where(
+            model.email == email, model.archived_at.is_(None), model.user_id != user_id)) is not None:
+        raise UserRejected("email_taken", "A user with this e-mail already exists.")
+
+
 def _change_user(engine: Engine, tenant_id: str, user_id: str, changes: dict) -> dict:
     with Session(engine) as db:  # one transaction: lock, change, check
         # Two admins removing each other at the same moment must not both succeed.
         db.execute(text("SELECT pg_advisory_xact_lock(hashtext('uretos.users'))"))
         user = _get_user(db, tenant_id, user_id, changes.get("archived_at"))
+        if "email" in changes:
+            _check_email_is_free(db, tenant_id, changes["email"], user_id)
         was_admin = _is_working_admin(user, _roles(tenant_id)[0])
         for field, value in changes.items():
             setattr(user, field, value)
@@ -174,6 +184,7 @@ def _insert_user(engine: Engine, tenant_id: str, user_id: str, fields: dict) -> 
     with Session(engine) as db:
         user = db.get(model, user_id)  # already there if a retry follows a successful commit
         if user is None:
+            _check_email_is_free(db, tenant_id, fields["email"], user_id)
             owner = {} if tenant_id == SYSTEM_TENANT else {"tenant_id": tenant_id}
             user = model(user_id=user_id, **owner, **fields)
             db.add(user)
