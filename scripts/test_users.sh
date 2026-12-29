@@ -50,7 +50,7 @@ if [ -n "$WITH_AUTH_API" ]; then
   image=uretos-v1-auth-api; code=/app/app
   export AUTH_JWT_SECRET="test-signing-key-test-signing-key-$$"
   docker run -d --name "$NAME-auth" --network "$NAME" -e RABBITMQ_URL="$RABBIT" -e AUTH_JWT_SECRET -e AUTH_COOKIE_SECURE \
-    -e AUTH_ALLOWED_ORIGINS=http://shell.test "$image" >/dev/null
+    -e AUTH_ALLOWED_ORIGINS="${TEST_ORIGIN:-http://shell.test}" "$image" >/dev/null
   containers+=("$NAME-auth")
 fi
 if [ -n "$WITH_ADMIN_API" ]; then

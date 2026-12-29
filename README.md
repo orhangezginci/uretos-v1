@@ -35,6 +35,7 @@ uretOS connects the machines on a shopfloor, records what they do, and shows it 
 
 Two browser applications use uretOS:
 
+- **[uretos-shell](https://github.com/orhangezginci/uretos-shell)**: the entry point for every user. It activates the PC, logs users in and opens the modules. It has its own repository.
 - **[uretos-cockpit](https://github.com/orhangezginci/uretos-cockpit)**: the 3D shopfloor with live machines, history and crew assignment. It has its own repository.
 - **Crew module** (`tools/crew-management-cockpit-poc`): creates, edits and deletes crew members. It is a prototype.
 
@@ -246,6 +247,17 @@ streamlit run tools/admin-panel/app.py
 Open <http://localhost:8501> and log in with this account. `URETOS_URL` (default `http://localhost:8888`) and `GATEWAY_URL` (default `http://localhost:8080`) select another uretOS server.
 
 A new customer needs a licence. It has one activation key and a maximum number of PCs. The key and the start passwords of new users are shown only once, because uretOS stores nothing but their hashes.
+
+### First login of a customer
+
+Create a licence for the customer in the admin panel and hand over the activation key. Then start the shell on the customer's PC:
+
+```bash
+git clone https://github.com/orhangezginci/uretos-shell.git ../uretos-shell
+cd ../uretos-shell && npm install && npm run dev
+```
+
+Open <http://localhost:5173>. The shell asks for the activation key once per PC, then for the first admin of the customer, and from then on only for the login. A different browser on the same PC counts as another workplace. `VITE_URETOS_URL` selects another uretOS server; it must have the same host name as the shell.
 
 ### What a machine needs
 
