@@ -37,6 +37,8 @@ RABBITMQ_ADMIN_USER = os.environ.get("RABBITMQ_ADMIN_USER", "uretos")
 RABBITMQ_ADMIN_PASSWORD = os.environ.get("RABBITMQ_ADMIN_PASSWORD", "uretos_dev_pass")
 
 _TENANT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$")
+# Stands for uretOS itself, see contracts/cloudevent-v1.0.json: its users are super_admins.
+RESERVED_TENANT_IDS = {"system"}
 
 POSTGRES_READY_TIMEOUT_SECONDS = 90
 
@@ -52,6 +54,8 @@ def _validate_tenant_id(tenant_id: str) -> None:
             "alphanumeric/hyphen, 3-32 chars, used directly in container "
             "and volume names."
         )
+    if tenant_id in RESERVED_TENANT_IDS:
+        raise ProvisioningError(f"tenant_id '{tenant_id}' is reserved.")
 
 
 def _pg_ident(tenant_id: str) -> str:
