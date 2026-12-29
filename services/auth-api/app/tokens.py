@@ -57,6 +57,6 @@ def create_token(tenant_id: str, user: dict, session_id: str) -> str:
 def read_token(token: str) -> dict | None:
     try:
         return jwt.decode(token, _signing_key, algorithms=[ALGORITHM], issuer=ISSUER, options={
-            "require": ["exp", "iat", "iss", "sub", "sid", "tenant", "role"]})
+            "require": ["exp", "iat", "iss", "sub", "sid", "tenant", "role", "must_change_password"]})
     except jwt.PyJWTError:
         return None

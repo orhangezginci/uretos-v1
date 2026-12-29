@@ -110,11 +110,15 @@ sequenceDiagram
 | `gateway-api` | Entry point for connector boxes and administration |
 | `shopfloor-bff-api` | Overview, history and live stream for the cockpits |
 | `crew-api` | Entry point for everything about the crew |
+| `auth-api` | PC activation, login and session JWT |
+| `admin-api` | Licences, activation keys and users, only for the operator of uretOS |
 | `tenant-provisioning-service` | Creates the containers of a new customer |
 | `tenant-command-service`, `tenant-query-service` | Customer registry |
 | `connector-box-command-service`, `connector-box-query-service` | Registration and pairing of boxes |
 | `machine-command-service`, `machine-query-service` | Machine registration, identity and limits |
 | `crew-command-service`, `crew-query-service` | Members, assignments and required levels |
+| `user-command-service`, `user-query-service` | Users, roles and login sessions |
+| `licence-command-service`, `licence-query-service` | Licences, activated PCs and the activation log |
 | `lov-command-service`, `lov-query-service` | Value lists in several languages, for example crew roles |
 | `timescale-writer-service`, `timescale-query-service` | History of status and measurements |
 | `connector-box-poller` | The software of the connector box; it runs in the factory, not on the uretOS server |
@@ -179,7 +183,7 @@ uretOS then waits for customers and connector boxes. Continue with [Connect a re
 | Address | What it is |
 |---|---|
 | <http://localhost:8080> | `gateway-api`, for connector boxes and administration |
-| <http://localhost:8888/api/v1/...> | `shopfloor-bff-api` and `crew-api` through Traefik, for browsers |
+| <http://localhost:8888/api/v1/...> | `shopfloor-bff-api`, `crew-api`, `auth-api` and `admin-api` through Traefik, for browsers |
 | <http://localhost:8090/dashboard/> | Traefik dashboard |
 | <http://localhost:15672> | RabbitMQ management, user `uretos`, password in `docker-compose.yml` |
 | `localhost:5432` | System database, credentials in `docker-compose.yml` |
@@ -223,19 +227,25 @@ curl "http://localhost:8080/v1/machines?tenant_id=my-company"
 
 ### Admin panel
 
-A simple internal page to create and list customers and connector boxes. It uses the same `gateway-api` calls as the commands above.
+An internal page for the operator of uretOS: customers, licences with activation keys, users and connector boxes.
+
+Create your own account first. This works only once, and the password is not shown while you type:
+
+```bash
+docker compose exec auth-api python create_super_admin.py
+```
+
+Then start the panel:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate   # .venv only once
 pip install -r tools/admin-panel/requirements.txt
-SUPER_ADMIN_USER=<name> SUPER_ADMIN_PASSWORD=<password> streamlit run tools/admin-panel/app.py
+streamlit run tools/admin-panel/app.py
 ```
 
-The fixed versions in `requirements.txt` need Python 3.13 or older. With Python 3.14, use `pip install streamlit requests` instead.
+Open <http://localhost:8501> and log in with this account. `URETOS_URL` (default `http://localhost:8888`) and `GATEWAY_URL` (default `http://localhost:8080`) select another uretOS server.
 
-Then open <http://localhost:8501>. Without the two variables, the login is `admin` / `changeme`. `GATEWAY_URL` selects another uretOS server.
-
-When a customer is created, uretOS generates the user names and passwords for its database and its RabbitMQ area. They are stored in the system database, used only by the services and never shown. They are **not** logins for people: user accounts for customers do not exist yet.
+A new customer needs a licence. It has one activation key and a maximum number of PCs. The key and the start passwords of new users are shown only once, because uretOS stores nothing but their hashes.
 
 ### What a machine needs
 
@@ -342,12 +352,43 @@ curl -N "http://localhost:8888/api/v1/shopfloor/stream?tenant_id=schwarzwald-met
 
 `POST`, `PATCH` and `PUT` take a JSON body with `tenant_id`. Levels go from 1 to 4. A member is `available`, at a `station` or in `training`; members in training cannot be assigned to machines that require level 3 or higher.
 
+### auth-api (port 8888)
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/v1/auth/workplace` | Is this PC activated, does the customer still need a first admin? |
+| `POST /api/v1/auth/activate` | Activate this PC: `key`, `name` |
+| `POST /api/v1/auth/first-admin` | Create the first admin: `email`, `name`, `password` |
+| `POST /api/v1/auth/login` | Log in: `email`, `password` |
+| `POST /api/v1/auth/system/login` | Log in as `super_admin`, without an activated PC |
+| `POST /api/v1/auth/refresh` | Renew the session JWT |
+| `GET /api/v1/auth/me` | Who is logged in |
+| `POST /api/v1/auth/password` | Change the own password: `current_password`, `new_password` |
+| `POST /api/v1/auth/logout` | Log out |
+
+The login is kept in cookies that scripts cannot read, so browser calls need `credentials: "include"`. The session JWT is valid for 15 minutes, a login for 12 hours. Roles are `super_admin` (operator of uretOS), `admin` and `user` (customer).
+
+### admin-api (port 8888)
+
+Traefik lets only a logged-in `super_admin` through.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/v1/admin/licences` | All licences with their activated PCs |
+| `POST /api/v1/admin/tenants/{id}/licence` | Create a licence: `max_workplaces`; returns the activation key once |
+| `PATCH /api/v1/admin/tenants/{id}/licence` | Change `max_workplaces` or `status` (`active`, `blocked`) |
+| `POST /api/v1/admin/tenants/{id}/licence/key` | Replace the activation key |
+| `DELETE /api/v1/admin/tenants/{id}/workplaces/{workplace_id}` | Release a PC |
+| `GET`, `POST /api/v1/admin/tenants/{id}/users` | List or create users; returns the start password once |
+| `PATCH`, `DELETE /api/v1/admin/tenants/{id}/users/{user_id}` | Change, block or delete a user |
+| `POST /api/v1/admin/tenants/{id}/users/{user_id}/password` | New start password |
+
 ## Data storage
 
 | Database | Content |
 |---|---|
-| `uretos-system-postgres` | Customers and their database access, connector boxes, value lists |
-| `tenant-<id>-postgres`, one per customer | `machines`, `crew_members`, `crew_assignments`, `crew_machine_requirements`, `machine_states`, `telemetry` |
+| `uretos-system-postgres` | Customers and their database access, licences, activated PCs, `super_admin` accounts, connector boxes, value lists |
+| `tenant-<id>-postgres`, one per customer | `users`, `user_sessions`, `machines`, `crew_members`, `crew_assignments`, `crew_machine_requirements`, `machine_states`, `telemetry` |
 
 `machine_states` (only changes) and `telemetry` (a row about every 3 seconds per machine) are TimescaleDB time-series tables. Eight machines running all day add about 230,000 telemetry rows. Nothing is deleted, compressed or summarised automatically yet.
 
@@ -401,11 +442,15 @@ python3 scripts/test_lov_e2e.py
 python3 scripts/test_virtual_shift.py
 ```
 
-These start a throwaway database of their own:
+These start throwaway containers of their own:
 
 ```bash
 scripts/test_first_status.sh
 scripts/test_status_table.sh
+scripts/test_users.sh
+scripts/test_licences.sh
+scripts/test_login.sh
+scripts/test_admin.sh   # needs .venv with the requirements of the admin panel
 ```
 
 `scripts/test_crew_api_e2e.py`, `test_machine_registration_e2e.py` and `test_tenant_provisioning_e2e.py` write test data into the running system. Use them only on a development system.
@@ -445,7 +490,8 @@ The database containers of customers are not part of the Compose file and keep r
 
 uretOS in its current state belongs on a development computer or in a closed test network.
 
-- **No login.** Anyone who can reach ports 8080 or 8888 can read and change the data of every customer. The login of the admin panel protects only its page, not the gateway behind it.
+- **The login does not protect everything yet.** Only `admin-api` requires it. Anyone who can reach ports 8080 or 8888 can still read and change the shopfloor and crew data of every customer, and create customers and boxes.
+- **HTTPS.** The login cookies are sent without encryption until uretOS runs behind HTTPS. Then set `AUTH_COOKIE_SECURE=true` and `AUTH_ALLOWED_ORIGINS` to the addresses of the browser modules.
 - **Weak box pairing.** The hardware ID is enough to pair a box. The pairing token is created but not checked.
 - **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
 - **Development passwords.** Broker, databases and the token secret use values that are public in this repository.
@@ -484,7 +530,7 @@ Before real use, at least login, own secrets, TLS and closed ports are needed.
     ├── sim-ctrl/          control simulated machines by hand
     ├── crew-management-cockpit-poc/   crew module
     ├── shopfloor-stream-poc/          simple page for the live stream
-    └── admin-panel/       internal page to create customers and boxes
+    └── admin-panel/       internal page for customers, licences, users and boxes
 ```
 
 ## License

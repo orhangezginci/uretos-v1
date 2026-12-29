@@ -311,6 +311,29 @@ def me():
     return jsonify({"user": _user_view(claims["tenant"], {**claims, "user_id": claims["sub"]})})
 
 
+@app.route(f"{BASE}/check", methods=["GET"])
+def check():
+    """Traefik asks this before it lets a request through to another service (forwardAuth), and hands the
+    X-Uretos-* headers on. Without RabbitMQ, because it runs for every single request.
+    ?role=... lets only this role in."""
+    origin = request.headers.get("Origin")
+    if origin and origin not in ALLOWED_ORIGINS and request.headers.get("X-Forwarded-Method") not in ("GET", "HEAD"):
+        raise Refused(403, "origin_not_allowed", "This website may not use the login.")
+    claims = tokens.read_token(request.cookies.get(TOKEN_COOKIE, ""))
+    if claims is None:
+        raise Refused(401, "token_expired", "Please log in or renew the session.")
+    if claims["must_change_password"]:
+        raise Refused(403, "password_change_required", "Please choose your own password first.")
+    role = request.args.get("role")
+    if role is not None and claims["role"] != role:
+        raise Refused(403, "not_allowed", "You are not allowed to do this.")
+    response = app.response_class(status=204)
+    response.headers["X-Uretos-Tenant"] = claims["tenant"]
+    response.headers["X-Uretos-User"] = claims["sub"]
+    response.headers["X-Uretos-Role"] = claims["role"]
+    return response
+
+
 @app.route(f"{BASE}/password", methods=["POST"])
 def change_password():
     """Changes the own password and ends all other logins of the user."""

@@ -6,6 +6,7 @@ set -euo pipefail
 SERVICE="${SERVICE:-user}"  # several are possible: "user licence"
 WITH_AUTH_API="${WITH_AUTH_API:-}"  # not empty: also start auth-api and run the test in its image
 TEST="${TEST:-test_users.py}"
+WITH_ADMIN_API="${WITH_ADMIN_API:-}"  # not empty: also start admin-api behind Traefik and run the test on this computer
 SECRETS="${SECRETS:-argon2id\$|c2FsdHNhbHRzYWx0|plain-secret|@firma-a}"  # must not show up in any log
 cd "$(dirname "$0")/.."
 NAME="uretos-test-users-$$"
@@ -48,15 +49,30 @@ image="uretos-v1-${SERVICE%% *}-command-service"; code=/app/src
 if [ -n "$WITH_AUTH_API" ]; then
   image=uretos-v1-auth-api; code=/app/app
   export AUTH_JWT_SECRET="test-signing-key-test-signing-key-$$"
-  docker run -d --name "$NAME-auth" --network "$NAME" -e RABBITMQ_URL="$RABBIT" -e AUTH_JWT_SECRET \
+  docker run -d --name "$NAME-auth" --network "$NAME" -e RABBITMQ_URL="$RABBIT" -e AUTH_JWT_SECRET -e AUTH_COOKIE_SECURE \
     -e AUTH_ALLOWED_ORIGINS=http://shell.test "$image" >/dev/null
   containers+=("$NAME-auth")
 fi
+if [ -n "$WITH_ADMIN_API" ]; then
+  docker run -d --name "$NAME-admin" --network "$NAME" -e RABBITMQ_URL="$RABBIT" uretos-v1-admin-api >/dev/null
+  containers+=("$NAME-admin")
+  # The routing rules of docker-compose.yml as a file: labels would also reach the running Traefik.
+  docker create --name "$NAME-traefik" -p 127.0.0.1::80 traefik:v3.6 --entrypoints.web.address=:80 \
+    --providers.file.filename=/rules.yml >/dev/null
+  docker compose config --format json | python3 scripts/traefik_rules.py "$NAME" > "${TMPDIR:-/tmp}/$NAME.json"
+  docker cp -q "${TMPDIR:-/tmp}/$NAME.json" "$NAME-traefik:/rules.yml"; rm "${TMPDIR:-/tmp}/$NAME.json"
+  docker network connect "$NAME" "$NAME-traefik"
+  docker start "$NAME-traefik" >/dev/null
+  URETOS_URL="http://$(docker port "$NAME-traefik" 80/tcp)"; export URETOS_URL AUTH_CONTAINER="$NAME-auth"
+fi
 sleep 4
 result=0
-docker run --rm -i --network "$NAME" -e PYTHONDONTWRITEBYTECODE=1 -e RABBITMQ_URL="$RABBIT" -e TEST_DB="$DB" \
+if [ -n "$WITH_ADMIN_API" ]; then
+  "${PYTHON:-.venv/bin/python}" "scripts/$TEST" || result=1
+else docker run --rm -i --network "$NAME" -e PYTHONDONTWRITEBYTECODE=1 -e RABBITMQ_URL="$RABBIT" -e TEST_DB="$DB" \
   -e AUTH_JWT_SECRET -e AUTH_HOST="$NAME-auth" -v "$PWD/contracts/activation_key.py:$code/activation_key.py:ro" \
   "$image" python - < "scripts/$TEST" || result=1
+fi
 
 logs="$(for container in "${containers[@]}"; do docker logs "$container" 2>&1; done)"
 if grep -qE "$SECRETS" <<<"$logs"; then

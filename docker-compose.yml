@@ -280,6 +280,29 @@ services:
       - tenant-net
     restart: unless-stopped
 
+  admin-api:
+    build: ./services/admin-api
+    container_name: uretos-admin-api
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: "amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.admin-api.rule=PathPrefix(`/api/v1/admin`)"
+      - "traefik.http.routers.admin-api.entrypoints=web"
+      # Traefik asks auth-api first. Only a super_admin gets through, everybody else gets the answer of auth-api.
+      - "traefik.http.routers.admin-api.middlewares=super-admin-only"
+      - "traefik.http.middlewares.super-admin-only.forwardauth.address=http://uretos-auth-api:8080/api/v1/auth/check?role=super_admin"
+      - "traefik.http.middlewares.super-admin-only.forwardauth.authResponseHeaders=X-Uretos-Tenant,X-Uretos-User,X-Uretos-Role"
+      - "traefik.http.services.admin-api.loadbalancer.server.port=8080"
+      - "traefik.docker.network=uretos-tenant-net"
+    networks:
+      - default
+      - tenant-net
+    restart: unless-stopped
+
   user-command-service:
     build: ./services/user-command-service
     container_name: uretos-user-command-service
