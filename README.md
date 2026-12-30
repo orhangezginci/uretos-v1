@@ -193,6 +193,8 @@ uretOS then waits for customers and connector boxes. Continue with [Connect a re
 | <http://localhost:15672> | RabbitMQ management, user `uretos`, password in `docker-compose.yml` |
 | `localhost:5432` | System database, credentials in `docker-compose.yml` |
 
+Other computers reach only ports 8080 and 8888. The dashboard, RabbitMQ (also port 5672) and the database answer only on the computer uretOS runs on.
+
 ## Connect a real shopfloor
 
 Create the customer and the box in the [admin panel](#admin-panel), or with the commands in steps 1 and 2. The commands run on the uretOS server and need no login, because whoever may use Docker there controls uretOS anyway.
@@ -482,6 +484,7 @@ scripts/test_login.sh
 scripts/test_admin.sh    # needs .venv with the requirements of the admin panel
 scripts/test_boxes.sh
 scripts/test_access.sh   # who gets the data of which customer; needs .venv as well
+scripts/test_ports.sh    # only the gateway and Traefik may be reachable from the network; starts nothing
 scripts/test_box_key.sh  # the real box software from the first start to a replacement; see the file for the images it needs
 ```
 
@@ -530,11 +533,11 @@ uretOS in its current state belongs on a development computer or in a closed tes
 - **HTTPS.** The login cookies are sent without encryption until uretOS runs behind HTTPS. Then set `AUTH_COOKIE_SECURE=true` and `AUTH_ALLOWED_ORIGINS` to the addresses of the browser modules.
 - **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
 - **Development passwords.** Broker, databases and the token secret use values that are public in this repository.
-- **Open administration.** The Traefik dashboard has no password. RabbitMQ and the system database are reachable from the network.
+- **Administration on the server.** The Traefik dashboard has no password, and RabbitMQ and the system database use the development passwords. Their ports are closed to other computers, but every program on the uretOS computer can use them.
 - **Docker access.** `tenant-provisioning-service` creates containers through a Docker proxy. Whoever controls that proxy controls the host.
 - **No encryption.** HTTP, RabbitMQ and OPC UA connections are unencrypted.
 
-Before real use, at least own secrets, TLS and closed ports are needed.
+Before real use, at least own secrets and TLS are needed.
 
 ## Known limits
 

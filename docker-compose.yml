@@ -4,10 +4,12 @@ services:
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     container_name: uretos-rabbitmq
-    ports:
-      - "5672:5672"
-      - "15672:15672"   # management UI, dev only
+    hostname: rabbitmq  # names the data folder; with a changing name a new container would start empty
+    ports:  # only for this computer, the services use the Docker network
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"   # management UI
     volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
       - ./infra/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
       - ./infra/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/10-defaults.conf:ro
     healthcheck:
@@ -15,6 +17,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
     networks:
       - default
       - tenant-net
@@ -40,7 +43,7 @@ services:
     image: postgres:16-alpine
     container_name: uretos-system-postgres
     ports:
-    - "5432:5432"
+    - "127.0.0.1:5432:5432"  # only for this computer
     environment:
       POSTGRES_USER: uretos_system
       POSTGRES_PASSWORD: uretos_system_dev_pass
@@ -52,6 +55,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
     networks:
       - default
       - tenant-net
@@ -458,7 +462,7 @@ services:
       - "--entrypoints.web.address=:80"
     ports:
       - "8888:80"
-      - "8090:8080"
+      - "127.0.0.1:8090:8080"  # dashboard without a password, only for this computer
     networks:
       - default
       - tenant-net
@@ -474,4 +478,5 @@ networks:
 
 volumes:
   auth-data:
+  rabbitmq-data:
   system-postgres-data:
