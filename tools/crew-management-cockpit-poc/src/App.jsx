@@ -11,8 +11,6 @@ import {
 import CockpitCanvas from "./components/CockpitCanvas"
 import "./App.css"
 
-const TENANT_ID = "schwarzwald-metallwaren"
-
 // Text field that saves on blur or Enter; Escape discards the edit.
 // onSave returns a promise. Afterwards the field shows the stored value again,
 // which is the old one if saving failed. keepFocus: stay in the field after Enter.
@@ -71,7 +69,7 @@ function applyCrewEvent(members, { event, member }) {
 
 const isComplete = (draft) => Boolean(draft?.name.trim() && draft.role_id)
 
-export default function App() {
+export default function App({ tenantId }) {
   const [members, setMembers] = useState([])
   const membersRef = useRef(members)
   membersRef.current = members
@@ -138,7 +136,7 @@ export default function App() {
       setLoading(true)
       try {
         setStatus("Verbinde…")
-        const list = await fetchCrewMembers()
+        const list = await fetchCrewMembers(tenantId)
         if (!cancelled && thisLoad === latestLoad) {
           setMembers(eventsWhileLoading.reduce(applyCrewEvent, list))
           setLoadError(null)
@@ -175,6 +173,7 @@ export default function App() {
     loadAll()
 
     stream = subscribeCrewEvents(
+      tenantId,
       (payload) => {
         const data = payload.data || {}
         if (!cancelled) {
@@ -269,7 +268,7 @@ export default function App() {
     setSaveError(null)
     try {
       const { member_id: draftId, ...fields } = sent
-      const member = await createCrewMember(fields)
+      const member = await createCrewMember(tenantId, fields)
       const latest = draftRef.current
       const changedMeanwhile = Object.fromEntries(
         Object.keys(fields).filter((field) => latest[field] !== sent[field]).map((field) => [field, latest[field]])
@@ -308,7 +307,7 @@ export default function App() {
     }
     setSaveError(null)
     try {
-      const saved = await updateCrewMember(member.member_id, changes)
+      const saved = await updateCrewMember(tenantId, member.member_id, changes)
       const stored = Object.fromEntries(Object.keys(changes).map((field) => [field, saved[field]]))
       // flushSync: queued skill changes must see this result
       flushSync(() => {
@@ -347,7 +346,7 @@ export default function App() {
     setDeleting(true)
     setDeleteError(null)
     try {
-      await deleteCrewMember(member.member_id)
+      await deleteCrewMember(tenantId, member.member_id)
       setMembers((prev) => prev.filter((x) => x.member_id !== member.member_id))
       setFocusedId((id) => (id === member.member_id ? null : id))
       setStatus(`Gelöscht: ${member.name}`)

@@ -1,5 +1,5 @@
-const API_BASE = "http://localhost:8888/api/v1"
-const TENANT_ID = "schwarzwald-metallwaren"
+import { API_BASE } from "../config"
+
 const LOV_CACHE = { roleIdByName: null, loaded: false }
 
 export async function fetchRoleLov() {
@@ -16,18 +16,18 @@ export async function fetchRoleLov() {
   return map
 }
 
-export async function fetchCrewMembers() {
-  const res = await fetch(`${API_BASE}/crew?tenant_id=${encodeURIComponent(TENANT_ID)}`)
+export async function fetchCrewMembers(tenantId) {
+  const res = await fetch(`${API_BASE}/crew?tenant_id=${encodeURIComponent(tenantId)}`)
   if (!res.ok) throw new Error(`crew list HTTP ${res.status}`)
   const data = await res.json()
   return data.members || []
 }
 
-export async function createCrewMember(payload) {
+export async function createCrewMember(tenantId, payload) {
   const res = await fetch(`${API_BASE}/crew`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tenant_id: TENANT_ID, ...payload }),
+    body: JSON.stringify({ tenant_id: tenantId, ...payload }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -37,11 +37,11 @@ export async function createCrewMember(payload) {
   return data.member
 }
 
-export async function updateCrewMember(memberId, changes) {
+export async function updateCrewMember(tenantId, memberId, changes) {
   const res = await fetch(`${API_BASE}/crew/${encodeURIComponent(memberId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tenant_id: TENANT_ID, ...changes }),
+    body: JSON.stringify({ tenant_id: tenantId, ...changes }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -51,8 +51,8 @@ export async function updateCrewMember(memberId, changes) {
   return data.member
 }
 
-export async function deleteCrewMember(memberId) {
-  const res = await fetch(`${API_BASE}/crew/${encodeURIComponent(memberId)}?tenant_id=${encodeURIComponent(TENANT_ID)}`, {
+export async function deleteCrewMember(tenantId, memberId) {
+  const res = await fetch(`${API_BASE}/crew/${encodeURIComponent(memberId)}?tenant_id=${encodeURIComponent(tenantId)}`, {
     method: "DELETE",
   })
   if (!res.ok) {
@@ -63,7 +63,7 @@ export async function deleteCrewMember(memberId) {
 }
 
 // onConnected runs on every (re)connect: events sent in between are lost, so reload then
-export function subscribeCrewEvents(onCrewEvent, onStatusChange, onConnected) {
+export function subscribeCrewEvents(tenantId, onCrewEvent, onStatusChange, onConnected) {
   let eventSource = null
   let retryTimer = null
 
@@ -73,7 +73,7 @@ export function subscribeCrewEvents(onCrewEvent, onStatusChange, onConnected) {
       eventSource = null
     }
 
-    const es = new EventSource(`${API_BASE}/shopfloor/stream?tenant_id=${encodeURIComponent(TENANT_ID)}`)
+    const es = new EventSource(`${API_BASE}/shopfloor/stream?tenant_id=${encodeURIComponent(tenantId)}`)
     eventSource = es
 
     es.addEventListener("connected", () => {
@@ -85,7 +85,7 @@ export function subscribeCrewEvents(onCrewEvent, onStatusChange, onConnected) {
       try {
         const payload = JSON.parse(event.data)
         const data = payload.data || {}
-        if (data.tenant_id && data.tenant_id !== TENANT_ID) return
+        if (data.tenant_id && data.tenant_id !== tenantId) return
 
         if (payload.type === "crew_event" && onCrewEvent) {
           onCrewEvent(payload)

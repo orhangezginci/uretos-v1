@@ -161,7 +161,7 @@ A new demo has no crew. This adds 24 example members; run it only once, a second
 python3 scripts/seed_crew.py
 ```
 
-To see everything in 3D, start the cockpit from its own repository and open <http://localhost:3000>:
+To see everything in 3D, start the cockpit from its own repository:
 
 ```bash
 git clone https://github.com/orhangezginci/uretos-cockpit.git ../uretos-cockpit
@@ -169,6 +169,8 @@ cd ../uretos-cockpit && npm install && npm run dev
 ```
 
 If the cockpit is already next to this folder with its packages installed, `start.sh` starts it for you.
+
+The cockpit shows the shopfloor of the logged-in customer. So create a licence for `schwarzwald-metallwaren` in the [admin panel](#admin-panel), then [activate the PC and log in](#first-login-of-a-customer) in the shell. After every `start.sh` this is needed again, because it also deletes accounts and licences.
 
 ### Option B: only uretOS
 
@@ -258,6 +260,8 @@ cd ../uretos-shell && npm install && npm run dev
 ```
 
 Open <http://localhost:5173>. The shell asks for the activation key once per PC, then for the first admin of the customer, and from then on only for the login. A different browser on the same PC counts as another workplace. `VITE_URETOS_URL` selects another uretOS server; it must have the same host name as the shell.
+
+The cockpit (<http://localhost:3000>) and the crew module (<http://localhost:3002>, start it with `npm install && npm run dev` in `tools/crew-management-cockpit-poc`) use the same login and show the data of this customer. They also work in a browser tab of their own, as long as somebody is logged in. Always open them with `localhost`, or with the host name of the uretOS server.
 
 ### What a machine needs
 
@@ -496,13 +500,14 @@ The database containers of customers are not part of the Compose file and keep r
 | Machine found but not assigned | All boxes of the customer are full (five machines each), or several machines have the same name and no unique serial number. See the box log. |
 | Machine is offline | The box log shows whether the OPC UA connection fails. |
 | Machine shows "no status" | It has none of the status values listed under [What a machine needs](#what-a-machine-needs). |
+| "Bitte melden Sie sich zuerst in uretOS an." | Log in at the shell in the same browser. The address needs the same host name as uretOS and must be listed in `AUTH_ALLOWED_ORIGINS`. |
 | Cockpit is empty | Open `http://localhost:8888/api/v1/shopfloor?tenant_id=<id>`. If this answers, check the settings of the cockpit. |
 
 ## Security
 
 uretOS in its current state belongs on a development computer or in a closed test network.
 
-- **The login does not protect everything yet.** Only `admin-api` requires it. Anyone who can reach ports 8080 or 8888 can still read and change the shopfloor and crew data of every customer, and create customers and boxes.
+- **The login does not protect everything yet.** Only `admin-api` requires it on the server; cockpit and crew module ask for the login, but the APIs behind them do not. Anyone who can reach ports 8080 or 8888 can still read and change the shopfloor and crew data of every customer, and create customers and boxes.
 - **HTTPS.** The login cookies are sent without encryption until uretOS runs behind HTTPS. Then set `AUTH_COOKIE_SECURE=true` and `AUTH_ALLOWED_ORIGINS` to the addresses of the browser modules.
 - **Weak box pairing.** The hardware ID is enough to pair a box. The pairing token is created but not checked.
 - **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
