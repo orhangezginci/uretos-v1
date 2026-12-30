@@ -10,6 +10,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
+from box_identity import KEY_FILE, auth_headers, mac_addresses, new_key
 from opc_inspector import inspect_machines
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -91,31 +92,42 @@ class OpcUaMdnsListener(ServiceListener):
             return list(dict.fromkeys(self._endpoints[k] for k in sorted(self._endpoints)))
 
 
-def perform_handshake() -> tuple[bool, int, str, int]:
-    """
-    Führt Handshake (und bei Bedarf initiales Pairing) mit der Gateway-API aus.
-    Liefert (erfolgreich, erlaubtes_maschinenlimit, lizenz_status, Anzahl gepairter Boxen des Kunden).
-    """
-    try:
+def pair() -> bool:
+    """Stellt die Box in uretOS vor: ID, MAC-Adressen und ihr Schlüssel. Klappt nur beim ersten Mal, siehe box_identity."""
+    macs = mac_addresses()
+    for _attempt in range(2):
         resp = requests.post(
-            f"{GATEWAY_URL}/v1/connector-boxes/handshake",
-            json={"hardware_id": HARDWARE_ID},
+            f"{GATEWAY_URL}/v1/connector-boxes/pair",
+            json={"hardware_id": HARDWARE_ID, "mac_addresses": macs},
+            headers=auth_headers(),
             timeout=10,
         )
-        if resp.status_code in (404, 403):
-            log.info("Box unbekannt oder noch nicht gepaired (HTTP %s). Starte Pairing...", resp.status_code)
-            pair_resp = requests.post(
-                f"{GATEWAY_URL}/v1/connector-boxes/pair",
-                json={"hardware_id": HARDWARE_ID},
-                timeout=10,
-            )
-            if pair_resp.status_code == 200:
-                log.info("Initiales Pairing erfolgreich. Wiederhole Handshake für Lizenzabruf...")
-                resp = requests.post(
-                    f"{GATEWAY_URL}/v1/connector-boxes/handshake",
-                    json={"hardware_id": HARDWARE_ID},
-                    timeout=10,
-                )
+        if resp.status_code == 200:
+            log.info("Pairing erfolgreich, uretOS kennt diese Box jetzt an ihrem Schlüssel.")
+            return True
+        if resp.status_code != 409:
+            break
+        log.info("Der bisherige Schlüssel gilt nicht mehr. Die Box legt einen neuen an.")
+        new_key()
+    log.warning("uretOS nimmt diese Box nicht an (HTTP %s). Im Admin-Panel prüfen: ID %s, eine der MAC-Adressen %s, "
+                "oder dort \"Pair again\" erlauben.", resp.status_code, HARDWARE_ID, ", ".join(macs) or "(keine gefunden)")
+    return False
+
+
+def handshake() -> requests.Response:
+    return requests.post(f"{GATEWAY_URL}/v1/connector-boxes/handshake", json={}, headers=auth_headers(), timeout=10)
+
+
+def perform_handshake() -> tuple[bool, int, str, int]:
+    """
+    Führt Handshake (und beim ersten Start das Pairing) mit der Gateway-API aus.
+    Liefert (erfolgreich, erlaubtes_maschinenlimit, lizenz_status, Anzahl gepairter Boxen des Kunden).
+    Status "refused": uretOS hat geantwortet und lehnt diese Box ab. Status "unreachable": keine brauchbare Antwort.
+    """
+    try:
+        resp = handshake()
+        if resp.status_code == 401 and pair():
+            resp = handshake()
 
         if resp.status_code == 200:
             data = resp.json()
@@ -131,7 +143,7 @@ def perform_handshake() -> tuple[bool, int, str, int]:
             return True, allowed_limit, license_status, boxes
 
         log.warning("Gateway-Handshake fehlgeschlagen mit Status %s", resp.status_code)
-        return False, 0, "unreachable", 1
+        return False, 0, "refused" if resp.status_code in (401, 403) else "unreachable", 1
 
     except Exception as exc:
         log.warning("Gateway nicht erreichbar (%s)", exc)
@@ -216,7 +228,8 @@ def register_machines(machines: list) -> tuple[str, str, list[str]]:
     try:
         resp = requests.post(
             f"{GATEWAY_URL}/v1/connector-boxes/autoscan",
-            json={"hardware_id": HARDWARE_ID, "machines": [m.to_dict() for m in machines]},
+            json={"machines": [m.to_dict() for m in machines]},
+            headers=auth_headers(),
             timeout=15,
         )
     except Exception as exc:
@@ -362,6 +375,12 @@ def main() -> None:
         log.error("BOX_HARDWARE_ID fehlt: Diese Box braucht ihre eigene ID, so wie sie in uretOS angelegt ist.")
         sys.exit(1)
     log.info("Starte Shopfloor-Poller für Box: %s", HARDWARE_ID)
+    try:
+        auth_headers()  # legt beim ersten Start den Schlüssel an
+    except OSError as exc:
+        log.error("Der Schlüssel der Box lässt sich nicht unter %s speichern (%s). Ohne ihn würde uretOS sie nach dem "
+                  "nächsten Neustart nicht mehr erkennen.", KEY_FILE, exc)
+        sys.exit(1)
 
     zeroconf = Zeroconf()
     listener = OpcUaMdnsListener()
@@ -400,7 +419,7 @@ def main() -> None:
             try:
                 # Periodischer Handshake, damit Lizenzänderungen / Sperrungen (0) im Betrieb greifen
                 ok, limit, status, paired_boxes = perform_handshake()
-                if ok:
+                if ok or status == "refused":
                     if limit != max_licensed_machines:
                         log.info(
                             "Lizenzkontingent aktualisiert: %d -> %d (Status: %s)",

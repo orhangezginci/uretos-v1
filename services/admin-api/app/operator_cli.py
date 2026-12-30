@@ -4,6 +4,7 @@ programs in this container controls uretOS anyway. Prints JSON.
 
   docker compose exec -T admin-api python operator_cli.py create-tenant <tenant_id>
   docker compose exec -T admin-api python operator_cli.py create-box <tenant_id> <hardware_id> <mac_address>
+  docker compose exec -T admin-api python operator_cli.py allow-pairing <hardware_id> <mac_address>
   docker compose exec -T admin-api python operator_cli.py boxes [tenant_id]
   docker compose exec -T admin-api python operator_cli.py machines <tenant_id>
 """
@@ -23,12 +24,19 @@ def boxes(tenant_id: str | None = None) -> list:
     return [box for box in operations.list_boxes() if tenant_id in (None, box["tenant_id"])]
 
 
+def allow_pairing(hardware_id: str, mac_address: str) -> dict:
+    box = next((box for box in operations.list_boxes() if box["hardware_id"] == hardware_id), None)
+    if box is None:
+        raise Rejected("box_not_found", "Connector box not found.")
+    return operations.allow_pairing(box["box_id"], mac_address)
+
+
 def machines(tenant_id: str) -> list:
     return query("uretos.machine.query.list", tenant_id, {"tenant_id": tenant_id})["machines"]
 
 
 COMMANDS = {"create-tenant": operations.create_tenant, "create-box": operations.create_box,
-            "boxes": boxes, "machines": machines}
+            "allow-pairing": allow_pairing, "boxes": boxes, "machines": machines}
 
 if __name__ == "__main__":
     name, *arguments = sys.argv[1:] or [""]

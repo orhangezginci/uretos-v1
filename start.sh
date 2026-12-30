@@ -88,7 +88,7 @@ TOPOLOGY=$("${SHOPFLOOR[@]}" config --format json | python3 scripts/shopfloor_to
     exit 1
 }
 EXPECTED=$(printf '%s' "$TOPOLOGY" | python3 -c 'import sys, json; print(json.load(sys.stdin)["expected"])')
-BOX_LIST=$(printf '%s' "$TOPOLOGY" | python3 -c 'import sys, json; [print(b["hardware_id"], b["container"]) for b in json.load(sys.stdin)["boxes"]]')
+BOX_LIST=$(printf '%s' "$TOPOLOGY" | python3 -c 'import sys, json; [print(b["hardware_id"], b["container"], b["mac_address"]) for b in json.load(sys.stdin)["boxes"]]')
 POLLERS=$(printf '%s\n' "$BOX_LIST" | awk '{printf "%s%s=%s", sep, $1, $2; sep=" "}')
 echo " -> Topologie: $(printf '%s\n' "$BOX_LIST" | grep -c .) Boxen, $(printf '%s' "$TOPOLOGY" | python3 -c 'import sys, json; print(len(json.load(sys.stdin)["servers"]))') OPC-Server, ${EXPECTED} Maschinen"
 
@@ -162,28 +162,22 @@ fi
 echo " -> Warte 10 Sekunden auf Stabilität des Tenant-Containers..."
 sleep 10
 
-# 5. Boxen automatisch registrieren und pairen (mit Retry-Schleife)
-#    Die Boxen stammen aus der Compose-Konfiguration (BOX_HARDWARE_ID der connector-box-NN-Services).
+# 5. Boxen mit ID und MAC-Adresse anlegen, wie im Admin-Panel. Beides steht in der Compose-Konfiguration.
+#    Das Pairing macht jede Box beim ersten Start selbst.
 #    Dateideskriptor 3: verhindert, dass Befehle in der Schleife die Box-Liste von stdin verbrauchen.
-while read -r BOX _CONTAINER <&3; do
-    echo "[5/6] Registriere und paire Box automatisch: $BOX..."
-    MAC_ADDRESS="AA:BB:CC:DD:EE:$(echo "$BOX" | tr -dc '0-9' | fold -w2 | head -n1)"
-    [ -z "$MAC_ADDRESS" ] && MAC_ADDRESS="AA:BB:CC:DD:EE:01"
-
+while read -r BOX _CONTAINER MAC_ADDRESS <&3; do
+    echo "[5/6] Lege Box an: $BOX ($MAC_ADDRESS)..."
+    if [ -z "$MAC_ADDRESS" ]; then
+        echo " -> [FEHLER] Box ${BOX} hat in ${SHOPFLOOR_FILE} keine mac_address."
+        exit 1
+    fi
     if ! RESPONSE=$("${OPERATOR[@]}" create-box "$TENANT_ID" "$BOX" "$MAC_ADDRESS" 2>&1 </dev/null); then
         echo " -> [FEHLER] Box ${BOX} konnte nicht angelegt werden: $RESPONSE"
         exit 1
     fi
 done 3<<< "$BOX_LIST"
 
-# Pairing direkt nacheinander, damit sich die Boxen beim Start gegenseitig als gepairt sehen
-while read -r BOX _CONTAINER <&3; do
-    curl -s -X POST "${GATEWAY_URL}/v1/connector-boxes/pair" \
-         -H "Content-Type: application/json" \
-         -d "{\"hardware_id\": \"${BOX}\"}" >/dev/null
-done 3<<< "$BOX_LIST"
-
-# 6. Shopfloor starten: Die Boxen sind jetzt gepairt, finden die Maschinen selbst und melden sie an
+# 6. Shopfloor starten: Die Boxen pairen sich, finden die Maschinen selbst und melden sie an
 echo "[6/6] Starte virtuellen Shopfloor (${SHOPFLOOR_FILE})..."
 "${SHOPFLOOR[@]}" up --build -d
 

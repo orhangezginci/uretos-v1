@@ -55,6 +55,7 @@ import uuid
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -82,7 +83,20 @@ def operator(*command: str, timeout: int):
     return 200, json.loads(done.stdout)
 
 
-def http(gateway: str, method: str, path: str, body: dict | None = None, timeout: int = 70):
+BOX_KEYS: dict[str, str] = {}  # Hardware-ID -> Schlüssel der simulierten Box
+
+
+def new_box_key(state_dir: Path, box_id: str) -> None:
+    """Ein vorhandener Schlüssel (--keep-state) bleibt, sonst wird er neu angelegt, wie bei einer echten Box."""
+    path = state_dir / "box.key"
+    if not path.exists():
+        state_dir.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600)
+        path.write_text(secrets.token_urlsafe(32))
+    BOX_KEYS[box_id] = path.read_text().strip()
+
+
+def http(gateway: str, method: str, path: str, body: dict | None = None, timeout: int = 70, box: str | None = None):
     if (method, path) == ("POST", "/v1/tenants"):
         return operator("create-tenant", body["tenant_id"], timeout=timeout)
     if (method, path) == ("POST", "/v1/connector-boxes"):
@@ -92,7 +106,8 @@ def http(gateway: str, method: str, path: str, body: dict | None = None, timeout
     if path.startswith("/v1/machines?tenant_id="):
         return operator("machines", urllib.parse.unquote(path.split("=", 1)[1]), timeout=timeout)
     req = urllib.request.Request(
-        gateway + path, method=method, headers={"Content-Type": "application/json"},
+        gateway + path, method=method,
+        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {BOX_KEYS[box]}"} if box else {})},
         data=json.dumps(body).encode() if body is not None else None,
     )
     try:
@@ -205,22 +220,24 @@ def fake_mac(box_id: str) -> str:
 
 
 def ensure_box(gw: str, box_id: str, tenant: str) -> str:
-    code, data = http(gw, "POST", "/v1/connector-boxes/handshake", {"hardware_id": box_id})
-    if code == 200:
+    """Legt die Box an und pairt sie. Ihr Schlüssel liegt dort, wo opc_discovery.py ihn gleich sucht."""
+    if http(gw, "POST", "/v1/connector-boxes/handshake", {}, box=box_id)[0] == 200:
         return "bereits angelegt und gepairt"
     note = "neu angelegt + gepairt"
-    if code == 404:
+    if box_id in box_name_map(gw):
+        code, data = operator("allow-pairing", box_id, fake_mac(box_id), timeout=70)  # der alte Schlüssel ist weg
+        note = "war angelegt, mit neuem Schlüssel gepairt"
+    else:
         code, data = http(gw, "POST", "/v1/connector-boxes",
                           {"tenant_id": tenant, "hardware_id": box_id, "mac_address": fake_mac(box_id)})
-        if code not in (200, 201):
-            raise RuntimeError(f"Box {box_id} anlegen fehlgeschlagen (HTTP {code}): {data}\n"
-                               f"  -> existiert der Tenant '{tenant}'? (POST /v1/tenants) oder --tenant angeben")
-    elif code != 403:
-        raise RuntimeError(f"Handshake für {box_id}: HTTP {code}: {data}")
-    code, data = http(gw, "POST", "/v1/connector-boxes/pair", {"hardware_id": box_id})
+    if code not in (200, 201):
+        raise RuntimeError(f"Box {box_id} anlegen fehlgeschlagen (HTTP {code}): {data}\n"
+                           f"  -> existiert der Tenant '{tenant}'? (POST /v1/tenants) oder --tenant angeben")
+    code, data = http(gw, "POST", "/v1/connector-boxes/pair",
+                      {"hardware_id": box_id, "mac_addresses": [fake_mac(box_id)]}, box=box_id)
     if code != 200:
         raise RuntimeError(f"Pairing {box_id} fehlgeschlagen (HTTP {code}): {data}")
-    code, data = http(gw, "POST", "/v1/connector-boxes/handshake", {"hardware_id": box_id})
+    code, data = http(gw, "POST", "/v1/connector-boxes/handshake", {}, box=box_id)
     if code != 200:
         raise RuntimeError(f"Handshake nach Pairing {box_id}: HTTP {code}: {data}")
     return note
@@ -237,10 +254,18 @@ def all_box_ids(gw: str, sim_ids: list[str]) -> list[str]:
     return ids
 
 
-def fetch_assignments(gw: str, box_ids: list[str]) -> tuple[dict[str, list], list[str]]:
-    result, errors = {}, []
+def fetch_assignments(gw: str, box_ids: list[str], tenant: str) -> tuple[dict[str, list], list[str]]:
+    """Simulierte Boxen fragen selbst, mit ihrem Schlüssel. Für alle anderen kommt die Liste vom Server."""
+    result, errors, others = {}, [], None
     for b in box_ids:
-        code, data = http(gw, "GET", f"/v1/connector-boxes/{b}/machines")
+        if b in BOX_KEYS:
+            code, data = http(gw, "GET", "/v1/connector-boxes/machines", box=b)
+        else:
+            if others is None:
+                others = operator("machines", tenant, timeout=70), box_name_map(gw)
+            (code, data), boxmap = others
+            if code == 200:
+                data = [m for m in data if boxmap.get(str(m.get("box_id"))) == b]
         if code == 200 and isinstance(data, list):
             result[b] = data
         else:
@@ -678,7 +703,7 @@ def run_probes(a, tenant: str, owners_by_box: dict[str, list], disc: dict, expec
 
     def claim(box: str, payload: dict) -> tuple[int, str | None]:
         try:
-            code, data = http(a.gateway, "POST", "/v1/connector-boxes/autoscan", {"hardware_id": box, "machines": [payload]})
+            code, data = http(a.gateway, "POST", "/v1/connector-boxes/autoscan", {"machines": [payload]}, box=box)
         except Exception:
             return 0, None
         return code, (data.get("error_code") if isinstance(data, dict) else None)
@@ -1075,13 +1100,14 @@ def main() -> int:
     print("[3/5] Boxen anlegen und pairen ...")
     try:
         for b in sim_ids:
+            new_box_key(state_root / b, b)
             note = ensure_box(a.gateway, b, tenant)
             pipeline.append(f"{b}: {note}")
             print(f"  ✓ {b}: {note}")
     except RuntimeError as exc:
         print(f"❌ {exc}")
         return 2
-    baseline, _ = fetch_assignments(a.gateway, all_box_ids(a.gateway, sim_ids))
+    baseline, _ = fetch_assignments(a.gateway, all_box_ids(a.gateway, sim_ids), tenant)
     for b, v in baseline.items():
         if v:
             print(f"  Ausgangslage: {b} besitzt bereits {len(v)} Maschine(n)")
@@ -1107,7 +1133,7 @@ def main() -> int:
         if i and a.stagger:
             time.sleep(a.stagger)
         env = {
-            **os.environ, "PYTHONUNBUFFERED": "1", "BOX_HARDWARE_ID": b, "GATEWAY_URL": a.gateway,
+            **os.environ, "PYTHONUNBUFFERED": "1", "BOX_HARDWARE_ID": b, "BOX_MAC": fake_mac(b), "GATEWAY_URL": a.gateway,
             "SCAN_PORTS": ports, "STATE_DIR": str(state_root / b), "MAX_MACHINES": str(a.max),
             "SCAN_INTERVAL_SECONDS": str(a.interval), "RETRY_REJECTED_SECONDS": str(a.interval * 2),
         }
@@ -1122,7 +1148,7 @@ def main() -> int:
     try:
         while True:
             time.sleep(5)
-            assign, errors = fetch_assignments(a.gateway, sim_ids)
+            assign, errors = fetch_assignments(a.gateway, sim_ids, tenant)
             disc = read_discovered(state_root, sim_ids)
             exp = expected or expected_from_discovered(disc)
             owners, _ = owners_from(assign, exp)
@@ -1152,7 +1178,7 @@ def main() -> int:
             print(f"  ▶ Stabilitätscheck ({settle}s) ...")
             before = {b: log_stats(state_root / b / "box.log")["registriert"] for b in sim_ids}
             time.sleep(settle)
-            after, errors = fetch_assignments(a.gateway, sim_ids)
+            after, errors = fetch_assignments(a.gateway, sim_ids, tenant)
             stable = ({b: len(v) for b, v in after.items()} == {b: len(v) for b, v in assign.items()}
                       and before == {b: log_stats(state_root / b / "box.log")["registriert"] for b in sim_ids})
             assign = after
@@ -1173,7 +1199,7 @@ def main() -> int:
     # ---- [5/5] Validierung + Report
     print("[5/5] Validierung ...")
     boxmap = box_name_map(a.gateway)
-    final_all, errs2 = fetch_assignments(a.gateway, all_box_ids(a.gateway, sim_ids))
+    final_all, errs2 = fetch_assignments(a.gateway, all_box_ids(a.gateway, sim_ids), tenant)
     disc = read_discovered(state_root, sim_ids)
     exp_final = expected or expected_from_discovered(disc)
     db_rows = tenant_db_machines(tenant) if docker_ok else None

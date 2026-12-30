@@ -77,8 +77,9 @@ check(command("create", tenant_id="firma-a", hardware_id="box-1", mac_address=MA
 check(command("create", tenant_id="firma-a", hardware_id="box-9", mac_address=MAC)[0] == "creation_failed", "same MAC address twice as well")
 check(refused(command("create", tenant_id="firma-a", hardware_id="box-9", mac_address="AA:BB"), "invalid_mac"), "and half a MAC address")
 check(refused(command("pair", hardware_id="box-9", key_hash=KEY, mac_addresses=[MAC]), "box_not_found"), "an unknown box cannot pair")
-for title, macs in (("another", [MAC_2]), ("no", []), ("a missing", None), ("a broken", ["x", None, 5])):
+for title, macs in (("another", [MAC_2]), ("no", []), ("a broken", ["x", None, 5])):
     check(refused(command("pair", hardware_id="box-1", key_hash=KEY, mac_addresses=macs), "wrong_mac"), f"nor a box with {title} MAC address")
+check(command("pair", hardware_id="box-1", key_hash=KEY)[0] == "pairing_failed", "nor one that does not say it")
 check(refused(command("pair", hardware_id="box-1", key_hash="secret", mac_addresses=[MAC]), "invalid_key"), "a key that is not hashed is refused")
 check(by_key(KEY) is None, "so far no key is known")
 event, paired = command("pair", hardware_id="box-1", key_hash=KEY, mac_addresses=["11:22:33:44:55:66", "aa:bb:cc:dd:ee:01"])
@@ -86,7 +87,7 @@ check(event == "paired" and paired["status"] == "paired" and paired["box_id"] ==
 check(by_key(KEY)["hardware_id"] == "box-1" and by_key(KEY)["tenant_id"] == "firma-a", "the key leads to box and customer")
 check(command("pair", hardware_id="box-1", key_hash=KEY, mac_addresses=[])[0] == "paired", "the same key again is accepted, if the answer was lost")
 check(refused(command("pair", hardware_id="box-1", key_hash=KEY_2, mac_addresses=[MAC]), "already_paired"), "another key is not, even with the right MAC address")
-check(refused(command("pair", hardware_id="box-1"), "already_paired"), "nor pairing without a key")
+check(command("pair", hardware_id="box-1")[0] == "pairing_failed", "nor pairing without a key")
 command("create", tenant_id="firma-b", hardware_id="box-2", mac_address=MAC_2)
 check(refused(command("pair", hardware_id="box-2", key_hash=KEY, mac_addresses=[MAC_2]), "invalid_key"), "two boxes cannot share a key")
 
@@ -101,6 +102,8 @@ check(refused(command("reset_pairing", box_id=box["box_id"], mac_address=MAC_2),
 check(by_key(KEY) is not None, "and nothing has changed")
 event, reset = command("reset_pairing", box_id=box["box_id"], mac_address="AA:BB:CC:DD:EE:03")
 check(event == "pairing_reset" and reset["status"] == "pending_pairing" and by_key(KEY) is None, "after the reset the old key is worth nothing", reset)
+check(refused(command("pair", hardware_id="box-1", key_hash=KEY, mac_addresses=["AA:BB:CC:DD:EE:03"]), "new_key_needed"), "even with the right MAC address")
+check(refused(command("pair", hardware_id="box-1", key_hash=KEY, mac_addresses=[MAC]), "wrong_mac"), "a wrong MAC address learns nothing about the old key")
 event, again = command("pair", hardware_id="box-1", key_hash=KEY_2, mac_addresses=["AA:BB:CC:DD:EE:03"])
 check(event == "paired" and again["box_id"] == box["box_id"], "the new box pairs and keeps the ID, so machines and history stay", again)
 for name, data in (("update", {"blocked": True}), ("reset_pairing", {"mac_address": "AA:BB:CC:DD:EE:04"})):
@@ -121,8 +124,6 @@ check(len(old) == 1 and old[0]["status"] == "paired" and old[0]["has_key"] is Fa
 check(refused(command("pair", hardware_id="old", key_hash=KEY_3, mac_addresses=[MAC_2]), "wrong_mac"), "its first key needs the MAC address too")
 event, box = command("pair", hardware_id="old", key_hash=KEY_3, mac_addresses=[MAC])
 check(event == "paired" and box["box_id"] == old[0]["box_id"], "then it gets the key without a reset", box)
-command("create", tenant_id="firma-a", hardware_id="old-2", mac_address=MAC_2)
-check(command("pair", hardware_id="old-2")[0] == "paired", "old box software can still pair for now")
 
 print("--- secrets")
 answers = json.dumps([query("list"), query("by_hardware_id", hardware_id="old"), by_key(KEY_3), box])

@@ -33,23 +33,23 @@ RABBITMQ_URL = os.environ.get("RABBITMQ_URL", "amqp://uretos:uretos_dev_pass@rab
 EXCHANGE = "uretos.events"
 SOURCE = "uretos/services/connector-box-command-service"
 
-# command -> (action, required fields, optional fields, success event, failure event)
+# command -> (action, required fields, success event, failure event)
 COMMANDS = {
-    "create": (insert_connector_box, ("tenant_id", "hardware_id", "mac_address"), (), "created", "creation_failed"),
-    "pair": (pair_connector_box, ("hardware_id",), ("key_hash", "mac_addresses"), "paired", "pairing_failed"),
-    "reset_pairing": (reset_pairing, ("box_id", "mac_address"), (), "pairing_reset", "reset_pairing_failed"),
-    "update": (set_blocked, ("box_id", "blocked"), (), "updated", "update_failed"),
+    "create": (insert_connector_box, ("tenant_id", "hardware_id", "mac_address"), "created", "creation_failed"),
+    "pair": (pair_connector_box, ("hardware_id", "key_hash", "mac_addresses"), "paired", "pairing_failed"),
+    "reset_pairing": (reset_pairing, ("box_id", "mac_address"), "pairing_reset", "reset_pairing_failed"),
+    "update": (set_blocked, ("box_id", "blocked"), "updated", "update_failed"),
 }
 
 
 def execute(name: str, data: dict) -> tuple[str, dict, str]:
     """-> (event, data, tenant)"""
-    action, required, optional, success, failure = COMMANDS[name]
+    action, required, success, failure = COMMANDS[name]
     try:
         missing = [f for f in required if data.get(f) in (None, "")]
         if missing:
             raise ConnectorBoxError(f"Missing required fields: {missing}")
-        box = action(**{f: data[f] for f in (*required, *optional) if f in data})
+        box = action(**{f: data[f] for f in required})
     except ConnectorBoxError as exc:
         log.error("%s refused: %s", name, exc)
         return failure, {"reason": str(exc), **({"error_code": exc.code} if exc.code else {})}, "system"

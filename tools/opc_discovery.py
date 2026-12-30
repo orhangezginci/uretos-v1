@@ -36,6 +36,8 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
+import re
 import random
 import signal
 import socket
@@ -71,6 +73,7 @@ def _ports(spec: str) -> list[int]:
 
 BOX_ID = os.environ.get("BOX_HARDWARE_ID", f"box-{uuid.getnode():012x}")
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway-api:8080").rstrip("/")
+BOX_MAC = os.environ.get("BOX_MAC") or ":".join(re.findall("..", f"{uuid.getnode():012x}"))
 AUTO_PAIR = os.environ.get("AUTO_PAIR", "false").lower() == "true"
 MAX_MACHINES = int(os.environ.get("MAX_MACHINES", "5"))
 SCAN_CIDR = os.environ.get("SCAN_CIDR", "")  # z.B. "192.168.10.0/24" oder "127.0.0.1/32"
@@ -274,6 +277,16 @@ def discover() -> dict[str, Machine]:
 
 
 # --------------------------------------------------------------------------- Gateway-Client
+def box_key() -> str:
+    """Eigener Schlüssel der Box, beim ersten Mal angelegt (wie in services/connector-box-poller/src/box_identity.py)."""
+    path = STATE_DIR / "box.key"
+    if not path.exists():
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600)
+        path.write_text(secrets.token_urlsafe(32))
+    return path.read_text().strip()
+
+
 class Gateway:
     """Dünner Client für die gateway-api. HTTP-Fehlercodes werden zurückgegeben, nicht geworfen;
     nur Netzwerkfehler (Gateway nicht erreichbar) werfen."""
@@ -284,7 +297,8 @@ class Gateway:
 
     def _req(self, method: str, path: str, body: dict | None = None):
         req = urllib.request.Request(
-            GATEWAY_URL + path, method=method, headers={"Content-Type": "application/json"},
+            GATEWAY_URL + path, method=method,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {box_key()}"},
             data=json.dumps(body).encode() if body is not None else None,
         )
         try:  # Gateway-RPC-Timeout ist 60 s -> etwas länger warten
@@ -297,10 +311,10 @@ class Gateway:
                 return e.code, {}
 
     def handshake(self):
-        return self._req("POST", "/v1/connector-boxes/handshake", {"hardware_id": BOX_ID})
+        return self._req("POST", "/v1/connector-boxes/handshake", {})
 
     def pair(self):
-        return self._req("POST", "/v1/connector-boxes/pair", {"hardware_id": BOX_ID})
+        return self._req("POST", "/v1/connector-boxes/pair", {"hardware_id": BOX_ID, "mac_addresses": [BOX_MAC]})
 
     def tenant_machines(self) -> list[dict] | None:
         """Alle Maschinen des Tenants (aller Boxen). None = nicht verfügbar."""
@@ -310,7 +324,7 @@ class Gateway:
         return data if code == 200 and isinstance(data, list) else None
 
     def list_machines(self) -> list[dict]:
-        code, data = self._req("GET", f"/v1/connector-boxes/{BOX_ID}/machines")
+        code, data = self._req("GET", "/v1/connector-boxes/machines")
         if code != 200 or not isinstance(data, list):
             raise RuntimeError(f"Maschinenliste nicht abrufbar (HTTP {code})")
         return data
@@ -403,7 +417,7 @@ def ensure_ready(gw: Gateway) -> bool:
     if code == 200:
         gw.tenant_id, gw.box_uuid = data.get("tenant_id"), data.get("box_id")
         return True
-    if code == 403 and AUTO_PAIR:
+    if code == 401 and AUTO_PAIR:
         pcode, pdata = gw.pair()
         log.info("Auto-Pairing: HTTP %d %s", pcode, pdata)
         return pcode == 200

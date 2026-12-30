@@ -68,7 +68,8 @@ if [ -n "$WITH_ADMIN_API" ]; then
   if [ -n "$WITH_SHOPFLOOR" ]; then
     docker run -d --name "$NAME-crew-api" --network "$NAME" -e RABBITMQ_URL="$RABBIT" "$IMAGES-crew-api" >/dev/null
     docker run -d --name "$NAME-shopfloor" --network "$NAME" -e RABBITMQ_URL="$RABBIT" "$IMAGES-shopfloor-bff-api" >/dev/null
-    docker create --name "$NAME-gateway" -p 127.0.0.1::8080 -e RABBITMQ_URL="$RABBIT" "$IMAGES-gateway-api" >/dev/null
+    docker create --name "$NAME-gateway" -p 127.0.0.1::8080 -e RABBITMQ_URL="$RABBIT" \
+      -e BOX_KEY_CACHE_SECONDS "$IMAGES-gateway-api" >/dev/null
     docker network connect "$NAME" "$NAME-gateway"
     docker start "$NAME-gateway" >/dev/null
     GATEWAY_URL="http://$(docker port "$NAME-gateway" 8080/tcp)"; export GATEWAY_URL

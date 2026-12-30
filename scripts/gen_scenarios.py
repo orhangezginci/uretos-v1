@@ -2,11 +2,9 @@
 """
 Erzeugt die Szenario-Dateien fuer den virtuellen Shopfloor (scenarios/*.yaml) aus einer kompakten Topologie-Beschreibung.
 
-Warum generiert: scripts/register_full_shopfloor.py liest die Compose-Datei als TEXT mit regulaeren Ausdruecken
-(MACHINE_NAME=..., BOX_HARDWARE_ID=...). YAML-Anker oder ${VAR} werden dort nicht aufgeloest, jeder Service muss
-vollstaendig ausgeschrieben sein. Bei 30 Maschinen waere das von Hand nicht pflegbar.
+Warum generiert: Jeder Service ist vollstaendig ausgeschrieben. Bei 30 Maschinen waere das von Hand nicht pflegbar.
 
-Boxen und Initializer werden aus shopfloor.yaml uebernommen (bleiben dort die Quelle der Wahrheit).
+Boxen werden aus shopfloor.yaml uebernommen (bleiben dort die Quelle der Wahrheit).
 Das Szenario "single" ist shopfloor.yaml selbst (8 Server x 1 Maschine) und wird nicht generiert.
 
 Aufruf:   python3 scripts/gen_scenarios.py            schreibt scenarios/*.yaml
@@ -57,7 +55,7 @@ HEADER_NOTE = (
 
 def _slice(text: str, start: str, end: str | None) -> str:
     """Textabschnitt von `start` bis vor `end`. Beide Marker muessen am ZEILENANFANG stehen, sonst wuerde z. B.
-    "  shopfloor-initializer:" auch in den eingerueckten depends_on-Bloecken der Boxen treffen."""
+    "volumes:" auch in den eingerueckten Bloecken der Boxen treffen."""
     m = re.search(r"(?m)^" + re.escape(start), text)
     if not m:
         raise SystemExit(f"Marker nicht gefunden: {start!r}")
@@ -114,26 +112,24 @@ def gateway_service(svc: str, machines: int) -> str:
 
 def generate(name: str, base_text: str) -> str:
     spec = SCENARIOS[name]
-    head = _slice(base_text, "name:", "  connector-box-01:")
+    head = _slice(base_text, "name:", "volumes:")
     box_tpl = _slice(base_text, "  connector-box-01:", "  connector-box-02:")
-    init_tpl = _slice(base_text, "  shopfloor-initializer:", None)
-    init_block = init_tpl.replace("./shopfloor.yaml:/app/shopfloor.yaml", f"./scenarios/{name}.yaml:/app/shopfloor.yaml")
-    if init_block == init_tpl:
-        raise SystemExit("Initializer-Volume './shopfloor.yaml:/app/shopfloor.yaml' in shopfloor.yaml nicht gefunden")
 
-    boxes = ""
+    boxes, volumes = "", "volumes:\n"
     for i in range(1, spec["boxes"] + 1):
-        boxes += box_tpl.replace("connector-box-01", f"connector-box-{i:02d}").replace("sim-box-01", f"sim-box-{i:02d}")
+        # connector-box-01, sim-box-01, Volume box-01 und die letzte Stelle der MAC-Adresse
+        boxes += box_tpl.replace("box-01", f"box-{i:02d}").replace("AA:BB:CC:DD:EE:01", f"AA:BB:CC:DD:EE:{i:02d}")
+        volumes += f"  box-{i:02d}:\n"
 
     machines = sum(spec["gateways"].values()) + len(spec["singles"])
     servers = len(spec["gateways"]) + len(spec["singles"])
     out = HEADER_NOTE.format(name=name, boxes=spec["boxes"], servers=servers, machines=machines)
-    out += head + boxes + "\n  # --- OPC-UA MASCHINEN-SIMULATOREN ---\n"
+    out += head + "\n" + volumes + "\nservices:\n" + boxes + "\n  # --- OPC-UA MASCHINEN-SIMULATOREN ---\n"
     for svc in spec["singles"]:
         out += single_service(svc) + "\n"
     for svc, n in spec["gateways"].items():
         out += gateway_service(svc, n) + "\n"
-    out += init_block
+    out = out.rstrip() + "\n"
     names = re.findall(r"(?m)^  ([a-z][\w-]*):\s*$", out)
     dup = sorted({n for n in names if names.count(n) > 1 and n != "default"})
     if dup:

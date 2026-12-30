@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS connector_boxes (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE connector_boxes ADD COLUMN IF NOT EXISTS key_hash TEXT UNIQUE;
+ALTER TABLE connector_boxes ADD COLUMN IF NOT EXISTS old_key_hash TEXT;
 ALTER TABLE connector_boxes ADD COLUMN IF NOT EXISTS paired_at TIMESTAMPTZ;
 ALTER TABLE connector_boxes ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE connector_boxes DROP COLUMN IF EXISTS pairing_token;
@@ -86,14 +87,14 @@ def insert_connector_box(tenant_id: str, hardware_id: str, mac_address: str) -> 
         ) from exc
 
 
-def pair_connector_box(hardware_id: str, key_hash: str | None = None, mac_addresses: list | None = None) -> dict[str, Any]:
+def pair_connector_box(hardware_id: str, key_hash: str, mac_addresses: list) -> dict[str, Any]:
     """
     pending_pairing -> paired. The same key again is accepted, so a box that never received the answer just repeats
-    it. Without key_hash: box software from before the key, allowed until the gateway requires the key.
+    it. After reset_pairing() the last key is refused, it might be the reason for the reset. The box then makes a new one.
     """
     with psycopg.connect(SYSTEM_DB_URL, row_factory=dict_row) as conn:
         box = conn.execute(
-            "SELECT status, blocked, key_hash, mac_address FROM connector_boxes WHERE hardware_id = %s FOR UPDATE",
+            "SELECT blocked, key_hash, old_key_hash, mac_address FROM connector_boxes WHERE hardware_id = %s FOR UPDATE",
             (hardware_id,),
         ).fetchone()
         if box is None:
@@ -101,27 +102,24 @@ def pair_connector_box(hardware_id: str, key_hash: str | None = None, mac_addres
         if box["blocked"]:
             raise ConnectorBoxError(f"Box '{hardware_id}' is blocked", "box_blocked")
 
-        if key_hash is None:
-            if box["status"] != "pending_pairing" or box["key_hash"]:
-                raise ConnectorBoxError(f"Box '{hardware_id}' is not in pending_pairing state "
-                                        f"(current status: '{box['status']}')", "already_paired")
-        else:
-            if not isinstance(key_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", key_hash):
-                raise ConnectorBoxError("key_hash must be a SHA-256 hash", "invalid_key")
-            if box["key_hash"] not in (None, key_hash):
-                raise ConnectorBoxError(f"Box '{hardware_id}' already has another key", "already_paired")
-            macs = {normalize_mac(mac) for mac in mac_addresses} if isinstance(mac_addresses, list) else set()
-            if box["key_hash"] is None and normalize_mac(box["mac_address"]) not in macs - {None}:
-                raise ConnectorBoxError(f"Box '{hardware_id}' has another MAC address than registered", "wrong_mac")
-            # Asked before, because PostgreSQL writes the hash into its log when the UNIQUE constraint refuses it.
-            if conn.execute("SELECT 1 FROM connector_boxes WHERE key_hash = %s AND hardware_id <> %s",
-                            (key_hash, hardware_id)).fetchone():
-                raise ConnectorBoxError("Another box already uses this key", "invalid_key")
+        if not isinstance(key_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", key_hash):
+            raise ConnectorBoxError("key_hash must be a SHA-256 hash", "invalid_key")
+        if box["key_hash"] not in (None, key_hash):
+            raise ConnectorBoxError(f"Box '{hardware_id}' already has another key", "already_paired")
+        macs = {normalize_mac(mac) for mac in mac_addresses} if isinstance(mac_addresses, list) else set()
+        if box["key_hash"] is None and normalize_mac(box["mac_address"]) not in macs - {None}:
+            raise ConnectorBoxError(f"Box '{hardware_id}' has another MAC address than registered", "wrong_mac")
+        if key_hash == box["old_key_hash"]:
+            raise ConnectorBoxError(f"Box '{hardware_id}' needs a new key", "new_key_needed")
+        # Asked before, because PostgreSQL writes the hash into its log when the UNIQUE constraint refuses it.
+        if conn.execute("SELECT 1 FROM connector_boxes WHERE key_hash = %s AND hardware_id <> %s",
+                        (key_hash, hardware_id)).fetchone():
+            raise ConnectorBoxError("Another box already uses this key", "invalid_key")
 
         return conn.execute(
             f"""
             UPDATE connector_boxes
-            SET status = 'paired', key_hash = COALESCE(%s, key_hash), paired_at = COALESCE(paired_at, now())
+            SET status = 'paired', key_hash = %s, paired_at = COALESCE(paired_at, now())
             WHERE hardware_id = %s RETURNING {_PUBLIC}
             """,
             (key_hash, hardware_id),
@@ -142,7 +140,8 @@ def _change(box_id: str, assignments: str, values: tuple) -> dict[str, Any]:
 
 def reset_pairing(box_id: str, mac_address: str) -> dict[str, Any]:
     """For a replaced or reset box: the old key ends, the next first key is accepted. Machines stay, they hang on box_id."""
-    return _change(box_id, "status = 'pending_pairing', key_hash = NULL, paired_at = NULL, mac_address = %s",
+    return _change(box_id, "status = 'pending_pairing', old_key_hash = COALESCE(key_hash, old_key_hash), "
+                           "key_hash = NULL, paired_at = NULL, mac_address = %s",
                    (_required_mac(mac_address),))
 
 

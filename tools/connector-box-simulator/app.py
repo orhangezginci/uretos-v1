@@ -3,12 +3,15 @@ uretOS Connector Box Simulator - throwaway internal tool.
 
 Simulates a physical uretOS Connector box booting, discovering OPC-UA machines
 (up to the licensed limit), trying a handshake first, falling back to pairing
-if unknown (404) or pending (403), and persisting discovered machines via the
+if its key is not known yet (401), and persisting discovered machines via the
 autoscan endpoint.
 """
 import logging
 import os
+import re
+import secrets
 import time
+from pathlib import Path
 
 import requests
 import streamlit as st
@@ -78,6 +81,16 @@ BOX_CSS = """
 """
 
 
+def box_key(hardware_id: str) -> str:
+    """Eigener Schlüssel je Box, beim ersten Boot angelegt, wie in der echten Box."""
+    path = Path.home() / ".uretos-box-simulator" / re.sub(r"[^\w-]", "_", hardware_id)
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.touch(mode=0o600)
+        path.write_text(secrets.token_urlsafe(32))
+    return path.read_text().strip()
+
+
 def render_box(display_line1, display_line2, leds):
     dots = "".join(
         '<div class="uretos-led-row"><span class="uretos-led-dot" '
@@ -111,7 +124,9 @@ def main():
         st.session_state.leds = {"POWER": LED_OFF, "NETWORK": LED_OFF, "URETOS": LED_OFF, "ERROR": LED_OFF}
 
     hardware_id = st.text_input("Hardware ID", value="edc701f0-bf8c-4024-b23e-d90499caafca", help="Beispiel: tennant-c-20260928-u31c")
+    mac_address = st.text_input("MAC-Adresse", value="AA:BB:CC:DD:EE:01", help="So, wie sie im Admin-Panel eingetragen ist")
     boot_clicked = st.button("Boot & Connect")
+    auth = {"Authorization": f"Bearer {box_key(hardware_id)}"} if hardware_id else {}
 
     box_placeholder = st.empty()
 
@@ -148,17 +163,21 @@ def main():
             box_placeholder.markdown(render_box("HANDSHAKE...", "VERIFYING TOKEN", st.session_state.leds), unsafe_allow_html=True)
             response = requests.post(
                 GATEWAY_URL + "/v1/connector-boxes/handshake",
-                json={"hardware_id": hardware_id},
+                json={},
+                headers=auth,
                 timeout=25,
             )
 
-            if response.status_code in (404, 403):
+            if response.status_code == 401:
                 box_placeholder.markdown(render_box("PAIRING...", "INITIAL REGISTRATION", st.session_state.leds), unsafe_allow_html=True)
                 response = requests.post(
                     GATEWAY_URL + "/v1/connector-boxes/pair",
-                    json={"hardware_id": hardware_id},
+                    json={"hardware_id": hardware_id, "mac_addresses": [mac_address]},
+                    headers=auth,
                     timeout=25,
                 )
+                if response.status_code == 200:
+                    response = requests.post(GATEWAY_URL + "/v1/connector-boxes/handshake", json={}, headers=auth, timeout=25)
                 action_msg = "Box erfolgreich gepaired & online!"
             else:
                 action_msg = "Handshake erfolgreich durchgeführt!"
@@ -175,10 +194,8 @@ def main():
             try:
                 scan_response = requests.post(
                     GATEWAY_URL + "/v1/connector-boxes/autoscan",
-                    json={
-                        "hardware_id": hardware_id,
-                        "machines": [m.to_dict() for m in identities],
-                    },
+                    json={"machines": [m.to_dict() for m in identities]},
+                    headers=auth,
                     timeout=25,
                 )
                 if scan_response.status_code == 200:
@@ -229,16 +246,15 @@ def main():
 
             if st.button("Status an Gateway senden"):
                 machine_id_to_send = selected_machine.name or "BasicMachineTool"
-                tenant_id = st.session_state.box_data.get("tenant_id", "test-tenant-e2e")
 
                 try:
                     status_resp = requests.patch(
                         f"{GATEWAY_URL}/v1/machines/{machine_id_to_send}/status",
                         json={
-                            "tenant_id": tenant_id,
                             "status": new_status,
                             "error_code": error_code if new_status != "ok" else None
                         },
+                        headers=auth,
                         timeout=10
                     )
                     if status_resp.status_code == 200:

@@ -11,24 +11,28 @@ Endpoints:
   POST  /v1/connector-boxes/autoscan
   POST  /v1/connector-boxes/discovered
   POST  /v1/connector-boxes/status
-  GET   /v1/connector-boxes/<hardware_id>/machines
+  GET   /v1/connector-boxes/machines
   POST  /v1/telemetry
   PATCH /v1/machines/<machine_id>/status
   GET   /healthz
 
-A box is known only by its hardware_id, there is no key yet. Never return the hardware_id of another box here.
+Every request except /pair and /healthz needs the key of the box: Authorization: Bearer <key>. Which box and which
+customer it is comes only from this key, whatever the message says. Never return the hardware_id of another box here.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 
 import pika
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 
 from cloudevents import build_envelope
 
@@ -40,7 +44,62 @@ EXCHANGE = "uretos.events"
 SOURCE = "uretos/services/gateway-api"
 TIMEOUT_SECONDS = int(os.environ.get("GATEWAY_RPC_TIMEOUT_SECONDS", "60"))
 
+# How long a key is trusted without asking again. A blocked box is shut out after this time at the latest.
+KEY_CACHE_SECONDS = float(os.environ.get("BOX_KEY_CACHE_SECONDS", "60"))
+# If the box service does not answer, known boxes may go on for this long, so that a restart leaves no gap in the history.
+KEY_GRACE_SECONDS = 600
+KEY_FORMAT = re.compile(r"[A-Za-z0-9_-]{43,128}")
+
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
+_known_keys: dict[str, tuple[float, dict]] = {}  # hash of a key -> (when asked, box)
+_known_keys_lock = threading.Lock()
+
+
+def sent_key_hash() -> str | None:
+    """SHA-256 is enough here: the key is 256 random bits, nobody can guess it from the hash."""
+    scheme, _, key = request.headers.get("Authorization", "").partition(" ")
+    return hashlib.sha256(key.encode()).hexdigest() if scheme == "Bearer" and KEY_FORMAT.fullmatch(key) else None
+
+
+def box_of_key(key_hash: str) -> dict | None:
+    """The box with this key, None if there is none. TimeoutError if nobody can say."""
+    now = time.monotonic()
+    with _known_keys_lock:
+        asked_at, box = _known_keys.get(key_hash, (None, None))
+    if box and now - asked_at < KEY_CACHE_SECONDS:
+        return box
+    try:
+        envelope = query_rpc("uretos.connectorbox.query.by_key", {"key_hash": key_hash}, timeout=2 if box else 8)
+    except pika.exceptions.AMQPError:
+        envelope = None
+    if envelope is None:
+        if box and now - asked_at < KEY_GRACE_SECONDS:
+            return box
+        raise TimeoutError
+    box = envelope["data"]["connector_box"]
+    with _known_keys_lock:
+        if box:
+            _known_keys[key_hash] = (now, box)
+        else:
+            _known_keys.pop(key_hash, None)
+    return box
+
+
+@app.before_request
+def only_known_boxes():
+    if request.path in ("/healthz", "/v1/connector-boxes/pair"):
+        return None
+    key_hash = sent_key_hash()
+    try:
+        g.box = box_of_key(key_hash) if key_hash else None
+    except TimeoutError:
+        return jsonify({"error": "uretOS cannot check the key at the moment.", "error_code": "unavailable"}), 503
+    if g.box is None:
+        return jsonify({"error": "This box is not known. Pair it first.", "error_code": "unknown_key"}), 401
+    if g.box["blocked"]:
+        return jsonify({"error": "This box is blocked.", "error_code": "box_blocked"}), 403
+    return None
 
 
 def publish_command_and_wait(command_type: str, data: dict, success_type: str, failure_type: str):
@@ -90,7 +149,7 @@ def publish_command_and_wait(command_type: str, data: dict, success_type: str, f
     return envelope_in
 
 
-def query_rpc(query_type: str, data: dict):
+def query_rpc(query_type: str, data: dict, timeout: float = TIMEOUT_SECONDS):
     """
     True RabbitMQ RPC via Direct-Reply-To, for query-services that only
     ever answer with a single '<query_type>.result' event type - no
@@ -129,7 +188,7 @@ def query_rpc(query_type: str, data: dict):
         body=json.dumps(envelope_out).encode("utf-8"),
     )
 
-    connection.process_data_events(time_limit=TIMEOUT_SECONDS)
+    connection.process_data_events(time_limit=timeout)
     connection.close()
 
     return result_holder.get("envelope")
@@ -147,47 +206,39 @@ def machine_query_error_response(data: dict):
 
 @app.route("/v1/connector-boxes/pair", methods=["POST"])
 def pair_connector_box():
-    payload = request.get_json(silent=True) or {}
-    hardware_id = payload.get("hardware_id")
+    payload = request.get_json(silent=True)
+    payload = payload if isinstance(payload, dict) else {}
+    hardware_id, mac_addresses, key_hash = payload.get("hardware_id"), payload.get("mac_addresses"), sent_key_hash()
 
-    if not hardware_id:
-        return jsonify({"error": "hardware_id is required"}), 400
+    if not isinstance(hardware_id, str) or not hardware_id or not isinstance(mac_addresses, list) or len(mac_addresses) > 64:
+        return jsonify({"error": "hardware_id and mac_addresses are required"}), 400
+    if key_hash is None:
+        return jsonify({"error": "The box has to send its own key.", "error_code": "unknown_key"}), 401
 
     log.info("Pairing request for hardware_id=%s", hardware_id)
     envelope = publish_command_and_wait(
         "uretos.connectorbox.command.pair",
-        {"hardware_id": hardware_id},
+        {"hardware_id": hardware_id, "mac_addresses": mac_addresses, "key_hash": key_hash},
         "uretos.connectorbox.event.paired",
         "uretos.connectorbox.event.pairing_failed",
     )
 
     if envelope is None:
         return jsonify({"error": "Timed out waiting for pairing result"}), 504
-
     if envelope["type"] == "uretos.connectorbox.event.paired":
-        return jsonify(envelope["data"]), 200
+        return jsonify({"status": "paired"}), 200
+    if envelope["data"].get("error_code") == "new_key_needed":  # only whoever has the old key gets here
+        return jsonify({"error": "Pair again with a new key.", "error_code": "new_key_needed"}), 409
+    # The same answer for every other reason. Otherwise anybody could try out which IDs and MAC addresses exist.
+    # The reason is in the log of connector-box-command-service.
+    return jsonify({"error": "Pairing refused.", "error_code": "pairing_refused"}), 403
 
-    # NOTE: kept simple for now - all failure reasons map to 400.
-    # Distinguishing "unknown hardware_id" (404) from "already paired" (409)
-    # by parsing the reason string would be more correct but more brittle;
-    # revisit once the gateway has more than one consumer of this response.
-    return jsonify({"error": envelope["data"].get("reason", "Pairing failed")}), 400
 
-
-@app.route("/v1/connector-boxes/<hardware_id>/machines", methods=["GET"])
-def list_machines_by_hardware_id(hardware_id: str):
-    # The box (system-postgres) is the authoritative source for box_id AND tenant_id.
-    box_env = query_rpc("uretos.connectorbox.query.by_hardware_id", {"hardware_id": hardware_id})
-    if box_env is None:
-        return jsonify({"error": "Timed out waiting for query result"}), 504
-
-    box = box_env.get("data", {}).get("connector_box")
-    if not box:
-        return jsonify({"error": "Connector box not found"}), 404
-
+@app.route("/v1/connector-boxes/machines", methods=["GET"])
+def list_machines_of_box():
     envelope = query_rpc(
         "uretos.machine.query.by_box",
-        {"box_id": box["box_id"], "tenant_id": box["tenant_id"]},
+        {"box_id": g.box["box_id"], "tenant_id": g.box["tenant_id"]},
     )
     if envelope is None:
         return jsonify({"error": "Timed out waiting for query result"}), 504
@@ -201,23 +252,8 @@ def list_machines_by_hardware_id(hardware_id: str):
 @app.route("/v1/connector-boxes/autoscan", methods=["POST"])
 def register_autoscan_machines():
     payload = request.get_json(silent=True) or {}
-    hardware_id = payload.get("hardware_id")
+    hardware_id = g.box["hardware_id"]
     machines = payload.get("machines", [])
-
-    if not hardware_id:
-        return jsonify({"error": "hardware_id is required"}), 400
-
-    # Pairing-Status selbst prüfen statt sich auf Handshake-vor-Autoscan beim Aufrufer zu verlassen
-    box_env = query_rpc("uretos.connectorbox.query.by_hardware_id", {"hardware_id": hardware_id})
-    if box_env is None:
-        return jsonify({"error": "Timed out waiting for query result"}), 504
-
-    box = box_env.get("data", {}).get("connector_box")
-    if not box:
-        return jsonify({"error": "Connector box not found"}), 404
-
-    if box.get("status") != "paired":
-        return jsonify({"error": "Box is not paired yet", "status": box.get("status")}), 403
 
     log.info("Autoscan registration request for hardware_id=%s, machines_count=%d", hardware_id, len(machines))
 
@@ -242,24 +278,8 @@ def register_autoscan_machines():
 
 @app.route("/v1/connector-boxes/handshake", methods=["POST"])
 def connector_box_handshake():
-    data = request.get_json(silent=True) or {}
-    hardware_id = data.get("hardware_id")
-
-    if not hardware_id:
-        return jsonify({"error": "hardware_id is required"}), 400
-
-    # Gezielter RPC-Query an den Query-Service
-    envelope = query_rpc("uretos.connectorbox.query.by_hardware_id", {"hardware_id": hardware_id})
-    if envelope is None:
-        return jsonify({"error": "Timed out waiting for query result"}), 504
-
-    box = envelope.get("data", {}).get("connector_box")
-
-    if not box:
-        return jsonify({"error": "Box not found, initial pairing required", "status": "pending_pairing"}), 404
-
-    if box.get("status") != "paired":
-        return jsonify({"error": "Box is not paired yet", "status": box.get("status")}), 403
+    box = g.box
+    hardware_id = box["hardware_id"]
 
     # Die Box teilt sich die Maschinen mit den anderen gepairten Boxen des Kunden. Sie erfährt nur deren Anzahl.
     boxes_env = query_rpc("uretos.connectorbox.query.list", {})
@@ -296,10 +316,10 @@ def update_machine_status(machine_id: str):
     payload = request.get_json(silent=True) or {}
     status = payload.get("status")  # "ok", "warning", "error"
     error_code = payload.get("error_code")
-    tenant_id = payload.get("tenant_id")
+    tenant_id = g.box["tenant_id"]
 
-    if not status or not tenant_id:
-        return jsonify({"error": "status and tenant_id are required"}), 400
+    if not status:
+        return jsonify({"error": "status is required"}), 400
 
     if status not in ("ok", "warning", "error"):
         return jsonify({"error": "Invalid status value. Must be 'ok', 'warning', or 'error'"}), 400
@@ -376,11 +396,10 @@ def report_discovered_machines():
     never waits for it.
     """
     payload = request.get_json(silent=True) or {}
-    hardware_id = payload.get("hardware_id")
+    box = g.box
+    hardware_id = box["hardware_id"]
     machines = payload.get("machines")
 
-    if not hardware_id:
-        return jsonify({"error": "hardware_id is required"}), 400
     if not isinstance(machines, list) or len(machines) > DISCOVERED_MAX_MACHINES:
         return jsonify({"error": f"machines must be a list with at most {DISCOVERED_MAX_MACHINES} entries"}), 400
 
@@ -395,15 +414,6 @@ def report_discovered_machines():
         entry["state"] = m["state"]
         entry["reason"] = str(m.get("reason") or "")[:300]
         clean.append(entry)
-
-    box_env = query_rpc("uretos.connectorbox.query.by_hardware_id", {"hardware_id": hardware_id})
-    if box_env is None:
-        return jsonify({"error": "Timed out waiting for query result"}), 504
-    box = box_env.get("data", {}).get("connector_box")
-    if not box:
-        return jsonify({"error": "Connector box not found"}), 404
-    if box.get("status") != "paired":
-        return jsonify({"error": "Box is not paired yet", "status": box.get("status")}), 403
 
     try:
         publish_event(
@@ -433,11 +443,11 @@ def healthz():
 @app.route("/v1/connector-boxes/status", methods=["POST"])
 def update_connector_box_status():
     payload = request.get_json(silent=True) or {}
-    hardware_id = payload.get("hardware_id")
+    hardware_id = g.box["hardware_id"]
     status = payload.get("status")
 
-    if not hardware_id or not status:
-        return jsonify({"error": "hardware_id and status are required"}), 400
+    if not status:
+        return jsonify({"error": "status is required"}), 400
 
     try:
         publish_event("uretos.connectorbox.event.status_reported", {"hardware_id": hardware_id, "status": status}, "system")
@@ -450,7 +460,7 @@ def update_connector_box_status():
 @app.route("/v1/telemetry", methods=["POST"])
 def receive_generic_telemetry():
     payload = request.get_json(silent=True) or {}
-    hardware_id = payload.get("box_id") or payload.get("hardware_id")
+    hardware_id, tenant_id = g.box["hardware_id"], g.box["tenant_id"]
     machine_id = payload.get("machine_id")
     telemetry_data = payload.get("telemetry", {})
 
@@ -459,16 +469,6 @@ def receive_generic_telemetry():
 
     if not isinstance(telemetry_data, dict):
         return jsonify({"error": "telemetry must be a dictionary"}), 400
-
-    # Tenant-ID robust auflösen: Entweder direkt im Payload oder dynamisch über die Hardware-ID der Box
-    tenant_id = payload.get("tenant_id")
-    if not tenant_id and hardware_id:
-        box_env = query_rpc("uretos.connectorbox.query.by_hardware_id", {"hardware_id": hardware_id})
-        if box_env and box_env.get("data", {}).get("connector_box"):
-            tenant_id = box_env["data"]["connector_box"].get("tenant_id")
-
-    if not tenant_id:
-        return jsonify({"error": "Could not resolve tenant_id for telemetry payload"}), 400
 
     try:
         publish_event(

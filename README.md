@@ -2,7 +2,7 @@
 
 uretOS connects the machines on a shopfloor, records what they do, and shows it live. A connector box in the factory finds machines over OPC UA by itself, registers them and sends their values. uretOS stores the history per customer and serves it to browser cockpits, together with the crew that works on the machines.
 
-> **Project status: in development, not ready for production.** Users have to log in, but connector boxes identify themselves only by their ID, and all passwords in this repository are development defaults. Read [Security](#security) before you run uretOS anywhere other than your own computer.
+> **Project status: in development, not ready for production.** Users have to log in and every connector box has its own key, but connections are not encrypted yet, and all passwords in this repository are development defaults. Read [Security](#security) before you run uretOS anywhere other than your own computer.
 
 ## Contents
 
@@ -203,7 +203,7 @@ Create the customer and the box in the [admin panel](#admin-panel), or with the 
 docker compose exec admin-api python operator_cli.py create-tenant my-company
 ```
 
-**2. Register the box.** You choose the hardware ID; it must be unique.
+**2. Register the box** with its MAC address. You choose the hardware ID; it must be unique.
 
 ```bash
 docker compose exec admin-api python operator_cli.py create-box my-company box-hall-1 00:11:22:33:44:55
@@ -216,7 +216,9 @@ BOX_HARDWARE_ID=box-hall-1 GATEWAY_URL=http://<uretos-server>:8080 \
   docker compose -f connector-box.yaml up -d
 ```
 
-The box pairs itself when it starts: it reports to the gateway with its ID, is paired on first contact, and then looks for machines. If it is not registered yet, it keeps trying until it is.
+Nothing else is needed at the customer: connect the box and switch it on. At its first start it makes its own key, pairs with its hardware ID and MAC address, and then looks for machines. If it is not registered yet, it keeps trying until it is, and its log names its MAC addresses.
+
+From then on uretOS recognises the box only by its key, which is kept in the Docker volume `box-data`. If the volume is lost or the box is replaced, open the box in the admin panel, choose *Pair again* and enter the MAC address. The new box takes over the machines and their history.
 
 Docker Desktop on macOS and Windows does not pass mDNS on, so a box there finds no machines in your network.
 
@@ -324,7 +326,7 @@ python3 tools/sim-ctrl/server.py   # http://127.0.0.1:8099
 
 | API | Who may use it |
 |---|---|
-| `gateway-api` | Connector boxes, identified only by their hardware ID |
+| `gateway-api` | Connector boxes, each with its own key |
 | `shopfloor-bff-api`, `crew-api` | Logged-in users of a customer; they get only the data of this customer |
 | `auth-api` | Everybody, it is the login |
 | `admin-api` | Logged-in `super_admin` |
@@ -333,12 +335,15 @@ Traefik asks `auth-api` about every request and hands the customer on in the hea
 
 ### gateway-api (port 8080)
 
+Every request except `/pair` and `/healthz` needs `Authorization: Bearer <key of the box>`. Box and customer come only from this key; an ID in the message is ignored. An unknown key gets 401, a blocked box 403.
+
 | Method and path | Purpose |
 |---|---|
-| `POST /v1/connector-boxes/handshake`, `/pair` | Start of a box |
+| `POST /v1/connector-boxes/pair` | First start of a box: `hardware_id`, `mac_addresses`, and its new key in the header |
+| `POST /v1/connector-boxes/handshake` | Customer and limits of the box |
 | `POST /v1/connector-boxes/autoscan`, `/discovered` | Report found machines |
 | `POST /v1/connector-boxes/status` | Heartbeat of a box |
-| `GET /v1/connector-boxes/{hardware_id}/machines` | Machines of a box |
+| `GET /v1/connector-boxes/machines` | Machines of a box |
 | `POST /v1/telemetry` | Measurements |
 | `PATCH /v1/machines/{machine_id}/status` | Status change |
 | `GET /healthz` | Health check |
@@ -404,7 +409,7 @@ Traefik lets only a logged-in `super_admin` through.
 | `PATCH`, `DELETE /api/v1/admin/tenants/{id}/users/{user_id}` | Change, block or delete a user |
 | `POST /api/v1/admin/tenants/{id}/users/{user_id}/password` | New start password |
 
-For scripts on the server, `docker compose exec admin-api python operator_cli.py` offers `create-tenant`, `create-box`, `boxes` and `machines` without a login.
+For scripts on the server, `docker compose exec admin-api python operator_cli.py` offers `create-tenant`, `create-box`, `allow-pairing`, `boxes` and `machines` without a login.
 
 ## Data storage
 
@@ -432,6 +437,8 @@ Services are configured with environment variables. These are the ones you are m
 |---|---|---|---|
 | `BOX_HARDWARE_ID` | connector box | none, required | ID of the box in uretOS |
 | `GATEWAY_URL` | connector box | none, required in `connector-box.yaml` | Address of the gateway |
+| `BOX_KEY_FILE` | connector box | `/data/box.key` | Where the box keeps its key; must be in a volume |
+| `BOX_KEY_CACHE_SECONDS` | `gateway-api` | 60 | A blocked box is shut out after this time at the latest |
 | `POLL_INTERVAL_SECONDS` | connector box | 10 (5 in the Compose files) | Seconds between two scans |
 | `POLL_INTERVAL` | connector box | 3 | Seconds between two readings of a machine |
 | `MAX_MACHINES_PER_BOX` | `machine-command-service`, `shopfloor-bff-api` | 5 | Keep both the same |
@@ -475,6 +482,7 @@ scripts/test_login.sh
 scripts/test_admin.sh    # needs .venv with the requirements of the admin panel
 scripts/test_boxes.sh
 scripts/test_access.sh   # who gets the data of which customer; needs .venv as well
+scripts/test_box_key.sh  # the real box software from the first start to a replacement; see the file for the images it needs
 ```
 
 `scripts/test_crew_api_e2e.py`, `test_machine_registration_e2e.py` and `test_tenant_provisioning_e2e.py` write test data into the running system. Use them only on a development system.
@@ -504,7 +512,8 @@ The database containers of customers are not part of the Compose file and keep r
 |---|---|
 | `network uretos-tenant-net ... could not be found` | Run `docker network create uretos-tenant-net`. |
 | Connector box stops at once | `BOX_HARDWARE_ID` is missing. The log says so. |
-| Box runs but finds no machines | Its ID must be registered in uretOS, and it must be in the same network as the machines. The machines must announce themselves by mDNS. |
+| Log of the box: "uretOS nimmt diese Box nicht an" | Hardware ID and one of the MAC addresses in this line must be registered in uretOS, and the box must not be blocked. After a lost volume or a replacement, choose *Pair again* in the admin panel. |
+| Box runs but finds no machines | It must be in the same network as the machines. The machines must announce themselves by mDNS. |
 | Machine found but not assigned | All boxes of the customer are full (five machines each), or several machines have the same name and no unique serial number. See the box log. |
 | Machine is offline | The box log shows whether the OPC UA connection fails. |
 | Machine shows "no status" | It has none of the status values listed under [What a machine needs](#what-a-machine-needs). |
@@ -515,16 +524,17 @@ The database containers of customers are not part of the Compose file and keep r
 
 uretOS in its current state belongs on a development computer or in a closed test network.
 
-- **Connector boxes have no secret.** Browsers need a login, but the gateway (port 8080) recognises a box only by its hardware ID. For measurements and status it even takes the customer from the message. Whoever can reach this port can send false values for any customer, and with a hardware ID also read the machines of this box. Keys for the boxes are being built; the services already store them, but the gateway does not ask for them yet, so blocking a box has no effect so far. Keep port 8080 inside the factory network.
+- **Keys of the boxes travel unencrypted.** Every box has its own key and uretOS stores only its hash, but without HTTPS whoever can read the network traffic can copy the key. Keep port 8080 inside the factory network.
+- **First pairing.** Until a registered box has paired for the first time, whoever knows its hardware ID and MAC address can pair in its place. The real box is then refused, so it gets noticed; *Pair again* shuts the stranger out.
+- **Machines of other boxes.** The gateway does not check yet whether a machine belongs to the box that reports it. This only concerns boxes of the same customer.
 - **HTTPS.** The login cookies are sent without encryption until uretOS runs behind HTTPS. Then set `AUTH_COOKIE_SECURE=true` and `AUTH_ALLOWED_ORIGINS` to the addresses of the browser modules.
-- **Weak box pairing.** The hardware ID is enough to pair a box. The MAC address is checked only together with a key.
 - **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
 - **Development passwords.** Broker, databases and the token secret use values that are public in this repository.
 - **Open administration.** The Traefik dashboard has no password. RabbitMQ and the system database are reachable from the network.
 - **Docker access.** `tenant-provisioning-service` creates containers through a Docker proxy. Whoever controls that proxy controls the host.
 - **No encryption.** HTTP, RabbitMQ and OPC UA connections are unencrypted.
 
-Before real use, at least a key for every box, own secrets, TLS and closed ports are needed.
+Before real use, at least own secrets, TLS and closed ports are needed.
 
 ## Known limits
 

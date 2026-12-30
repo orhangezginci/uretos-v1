@@ -34,8 +34,8 @@ class Reply:
     status_code, text = 200, ""
 
 
-poller.requests.post = lambda url, json, timeout: sent.append(json["telemetry"]) or Reply()
-poller.requests.patch = lambda url, json, timeout: statuses.append((json["status"], json["error_code"])) or Reply()
+poller.requests.post = lambda url, json, headers, timeout: sent.append(json["telemetry"]) or Reply()
+poller.requests.patch = lambda url, json, headers, timeout: statuses.append((json["status"], json["error_code"])) or Reply()
 poller.POLL_INTERVAL = 0.1
 
 
@@ -72,7 +72,7 @@ async def read(machine, port, seconds=6.0, through=None):
     owned = box.OwnedMachine("M-1", machine.name, f"opc.tcp://127.0.0.1:{through or port}", machine.node_id, machine.node_name)
     args = box.worker_command(owned)
     args = dict(zip(args[2::2], args[3::2]))
-    task = asyncio.create_task(poller.poll_loop("t", "b", "M-1", args["--node-name"], args["--endpoint"], args.get("--node-id")))
+    task = asyncio.create_task(poller.poll_loop("M-1", args["--node-name"], args["--endpoint"], args.get("--node-id")))
     for _ in range(int(seconds / 0.05)):
         await asyncio.sleep(0.05)
         if sent:

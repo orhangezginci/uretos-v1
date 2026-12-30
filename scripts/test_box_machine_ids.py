@@ -35,7 +35,7 @@ class Gateway:
     def __init__(self):
         self.ids, self.answer, self.requests = {}, None, []
 
-    def post(self, url, json, timeout):
+    def post(self, url, json, timeout, headers=None):
         self.requests.append(json["machines"])
         status, body = self.answer(json["machines"]) if self.answer else (200, {"machines": [
             {"machine_id": self.ids.setdefault(m["serial"] or m["name"], f"M-{len(self.ids) + 1}"), "name": m["name"]}

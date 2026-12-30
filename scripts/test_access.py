@@ -5,6 +5,7 @@ login, and the gateway serves only connector boxes. Started by test_access.sh, n
 import http.client
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -58,8 +59,9 @@ class Client:
         events.append(("ended", time.time()))
 
 
-def box(method, path, body=None):
-    response = requests.request(method, f"{GATEWAY}{path}", json=body, timeout=60)
+def box(method, path, body=None, key=None):
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    response = requests.request(method, f"{GATEWAY}{path}", json=body, headers=headers, timeout=60)
     try:
         return response.status_code, response.json()
     except ValueError:
@@ -99,30 +101,95 @@ def section(title):
     print(f"--- {title}", flush=True)
 
 
-section("connector boxes work without a login")
+section("connector boxes prove with their key who they are")
+KEYS = {name: secrets.token_urlsafe(32) for name in ("box-firma-a", "box-firma-b", "box-a2", "nobody")}
+MACS = {"box-firma-a": "AA:BB:CC:DD:EE:01", "box-firma-b": "AA:BB:CC:DD:EE:02", "box-a2": "AA:BB:CC:DD:EE:09"}
+
+
+def pair(name, mac=None, key=None):
+    return box("POST", "/v1/connector-boxes/pair", {"hardware_id": name, "mac_addresses": [mac or MACS.get(name, "02:00:00:00:00:01")]},
+               key=key or KEYS[name])
+
+
+def handshake(name):
+    return box("POST", "/v1/connector-boxes/handshake", {}, key=KEYS[name])
+
+
 for tenant in people:
-    check(box("POST", "/v1/connector-boxes/handshake", {"hardware_id": f"box-{tenant}"})[0] == 403, f"box of {tenant} is not paired yet")
-    check(box("POST", "/v1/connector-boxes/pair", {"hardware_id": f"box-{tenant}"})[0] == 200, "it pairs itself")
-status, answer = box("POST", "/v1/connector-boxes/handshake", {"hardware_id": "box-firma-a"})
+    check(handshake(f"box-{tenant}")[0] == 401, f"box of {tenant} is not paired yet")
+refusals = [pair("box-firma-a", mac="02:00:00:00:00:01"), pair("nobody"), pair("nobody", mac=MACS["box-firma-a"])]
+for tenant in people:
+    check(pair(f"box-{tenant}") == (200, {"status": "paired"}), "it pairs itself, the answer reveals nothing")
+refusals += [pair("box-firma-a", key=KEYS["nobody"]), pair("box-a2", key=KEYS["box-firma-a"])]
+check(len({json.dumps(r) for r in refusals}) == 1 and refusals[0][0] == 403, "every refused pairing gets the same answer", refusals)
+check(pair("box-firma-a")[0] == 200, "the same box may repeat it, if the answer was lost")
+check([box("POST", "/v1/connector-boxes/pair", body, key=key)[0] for body, key in (
+    ({"hardware_id": "box-a2", "mac_addresses": [MACS["box-a2"]]}, None), ({"hardware_id": "box-a2", "mac_addresses": [MACS["box-a2"]]}, "short"),
+    ({"hardware_id": "box-a2"}, KEYS["box-a2"]), ({"hardware_id": {}, "mac_addresses": []}, KEYS["box-a2"]), ([], KEYS["box-a2"]))]
+      == [401, 401, 400, 400, 400], "incomplete pairings are refused")
+status, answer = handshake("box-firma-a")
 check(status == 200 and answer["tenant_id"] == "firma-a" and answer["paired_boxes"] == 1, "handshake counts only paired boxes of the own customer", answer)
-box("POST", "/v1/connector-boxes/pair", {"hardware_id": "box-a2"})
-answer = box("POST", "/v1/connector-boxes/handshake", {"hardware_id": "box-firma-a"})[1]
+pair("box-a2")
+answer = handshake("box-firma-a")[1]
 check(answer["paired_boxes"] == 2 and "box-a2" not in json.dumps(answer), "a second box is counted, not named", answer)
 ids = {}
 for tenant, machine in (("firma-a", "LATHE-A"), ("firma-b", "MILL-B")):
-    status, answer = box("POST", "/v1/connector-boxes/autoscan", {"hardware_id": f"box-{tenant}", "machines": [
-        {"machine_id": machine, "name": machine, "endpoint_url": "opc.tcp://10.0.0.1:4840"}]})
+    status, answer = box("POST", "/v1/connector-boxes/autoscan", {"machines": [
+        {"machine_id": machine, "name": machine, "endpoint_url": "opc.tcp://10.0.0.1:4840"}]}, key=KEYS[f"box-{tenant}"])
     ids[tenant] = answer["machines"][0]["machine_id"] if status == 200 else None
     check(status == 200, f"box of {tenant} registers its machine", answer)
-check(box("POST", "/v1/connector-boxes/status", {"hardware_id": "box-firma-a", "status": "connected"})[0] == 200, "a box may send a heartbeat")
+check(box("POST", "/v1/connector-boxes/status", {"status": "connected"}, key=KEYS["box-firma-a"])[0] == 200, "a box may send a heartbeat")
+status, answer = box("GET", "/v1/connector-boxes/machines", key=KEYS["box-firma-a"])
+check(status == 200 and [m["name"] for m in answer] == ["LATHE-A"], "and ask for its machines", answer)
+
+section("no request without a key")
+claim = {"machines": [{"machine_id": "EVIL", "name": "EVIL", "endpoint_url": "opc.tcp://10.0.0.9:4840"}]}
+box_requests = [("POST", "/v1/connector-boxes/handshake", {}), ("POST", "/v1/connector-boxes/autoscan", claim), ("POST", "/v1/connector-boxes/discovered", claim),
+                ("POST", "/v1/connector-boxes/status", {"status": "connected"}), ("GET", "/v1/connector-boxes/machines", None),
+                ("POST", "/v1/telemetry", {"machine_id": ids["firma-a"], "telemetry": {"temperature": 1}}),
+                ("PATCH", f"/v1/machines/{ids['firma-a']}/status", {"status": "error"})]
+for method, path, body in box_requests:
+    named = {**body, "tenant_id": "firma-a", "hardware_id": "box-firma-a", "box_id": "box-firma-a"} if body is not None else None
+    got = [box(method, path, named, key=key)[0] for key in (None, KEYS["nobody"], "x", KEYS["box-firma-a"][:-1] + "!")]
+    check(got == [401] * 4, f"{method} {path}", got)
+
+section("a message cannot name another box or customer")
+other = {"tenant_id": "firma-b", "hardware_id": "box-firma-b", "box_id": "box-firma-b"}
+check(box("POST", "/v1/connector-boxes/handshake", other, key=KEYS["box-firma-a"])[1]["tenant_id"] == "firma-a", "handshake")
+box("POST", "/v1/connector-boxes/autoscan", {**other, "machines": [{"machine_id": "EXTRA-A", "name": "EXTRA-A", "endpoint_url": "opc.tcp://10.0.0.3:4840"}]}, key=KEYS["box-a2"])
+check(names(b.call("GET", "/shopfloor")[1]) == ["MILL-B"] and names(a.call("GET", "/shopfloor")[1]) == ["EXTRA-A", "LATHE-A"], "a machine lands at the own customer")
+seen_b = []
+listener = threading.Thread(target=b.stream, args=(90, seen_b), daemon=True)
+listener.start()
+time.sleep(3)
+box("POST", "/v1/telemetry", {**other, "machine_id": ids["firma-b"], "telemetry": {"temperature": 99}}, key=KEYS["box-firma-a"])
+box("PATCH", f"/v1/machines/{ids['firma-b']}/status", {**other, "status": "error"}, key=KEYS["box-firma-a"])
+time.sleep(2)
+check(len(seen_b) == 2, "measurements and status of firma-a never reach firma-b", seen_b)
+
+section("blocked and replaced boxes")
+box_id = next(x["box_id"] for x in root.call("GET", "/admin/connector-boxes")[1]["connector_boxes"] if x["hardware_id"] == "box-a2")
+check(root.call("PATCH", f"/admin/connector-boxes/{box_id}", {"blocked": True})[0] == 200, "box blocked")
+time.sleep(3)
+check([box(m, p, d, key=KEYS["box-a2"])[0] for m, p, d in box_requests] == [403] * 7, "it can do nothing any more")
+check(pair("box-a2")[0] == 403 and handshake("box-firma-a")[0] == 200, "not even pair, other boxes go on")
+root.call("PATCH", f"/admin/connector-boxes/{box_id}", {"blocked": False})
+time.sleep(3)
+check(handshake("box-a2")[0] == 200, "active again with the same key")
+check(root.call("POST", f"/admin/connector-boxes/{box_id}/pairing", {"mac_address": "AA:BB:CC:DD:EE:0A"})[0] == 200, "box replaced")
+time.sleep(3)
+status, answer = pair("box-a2", mac="AA:BB:CC:DD:EE:0A")
+check(handshake("box-a2")[0] == 401 and (status, answer.get("error_code")) == (409, "new_key_needed"), "the old key is worth nothing", answer)
+KEYS["box-a2"] = secrets.token_urlsafe(32)
+check(pair("box-a2", mac="AA:BB:CC:DD:EE:0A")[0] == 200 and handshake("box-a2")[1]["box_id"] == box_id, "the new box takes its place")
 
 section("the gateway serves only boxes")
 for method, path, body in (("GET", "/v1/tenants", None), ("POST", "/v1/tenants", {"tenant_id": "firma-x"}),
                            ("GET", "/v1/connector-boxes", None), ("POST", "/v1/connector-boxes", {"tenant_id": "firma-a", "hardware_id": "x", "mac_address": "y"}),
                            ("GET", "/v1/machines?tenant_id=firma-a", None), ("GET", "/v1/connector-boxes/status", None),
                            ("GET", "/v1/connector-boxes/active-scan", None)):
-    status = box(method, path, body)[0]
-    check(status in (404, 405), f"closed: {method} {path}", status)
+    status = box(method, path, body, key=KEYS["box-firma-a"])[0]
+    check(status in (404, 405) and box(method, path, body)[0] == 401, f"closed: {method} {path}", status)
 
 section("nothing without a login")
 forged = {"X-Uretos-Tenant": "firma-a", "X-Uretos-User": "US-1", "X-Uretos-Role": "admin", "X-Uretos-Expires": "9999999999"}
@@ -138,14 +205,14 @@ check(anybody.call("GET", "/shopfloor", Cookie="uretos_token=eyJhbGciOiJub25lIn0
 check(root.call("GET", "/shopfloor")[0] == root.call("GET", "/crew")[0] == 403, "the super_admin belongs to no customer")
 
 section("everybody sees the own customer")
-for client, tenant, machine in ((a, "firma-a", "LATHE-A"), (b, "firma-b", "MILL-B")):
+for client, tenant, machines in ((a, "firma-a", ["EXTRA-A", "LATHE-A"]), (b, "firma-b", ["MILL-B"])):
     status, overview = client.call("GET", "/shopfloor")
-    check(status == 200 and overview["tenant_id"] == tenant and names(overview) == [machine], f"{tenant} sees its machine", overview)
+    check(status == 200 and overview["tenant_id"] == tenant and names(overview) == machines, f"{tenant} sees its machine", overview)
     check(all(f"box-{tenant}" in x["hardware_id"] or x["hardware_id"] == "box-a2" for x in overview["boxes"]), "and only its boxes")
 check(next(x for x in a.call("GET", "/shopfloor")[1]["boxes"] if x["hardware_id"] == "box-firma-a")["activity"] == "connected", "the heartbeat arrives in the overview")
-check(names(a.call("GET", "/shopfloor?tenant_id=firma-b")[1]) == ["LATHE-A"], "tenant_id in the address changes nothing")
-check(names(a.call("GET", "/shopfloor", **{**forged, "X-Uretos-Tenant": "firma-b"})[1]) == ["LATHE-A"], "nor does a made-up header")
-check(names(a.call("GET", "/shopfloor", **{"X_Uretos_Tenant": "firma-b"})[1]) == ["LATHE-A"], "nor one with underscores")
+check(names(a.call("GET", "/shopfloor?tenant_id=firma-b")[1]) == ["EXTRA-A", "LATHE-A"], "tenant_id in the address changes nothing")
+check(names(a.call("GET", "/shopfloor", **{**forged, "X-Uretos-Tenant": "firma-b"})[1]) == ["EXTRA-A", "LATHE-A"], "nor does a made-up header")
+check(names(a.call("GET", "/shopfloor", **{"X_Uretos_Tenant": "firma-b"})[1]) == ["EXTRA-A", "LATHE-A"], "nor one with underscores")
 check(names(a.call("GET", "/crew", **{"X_Uretos_Tenant": "firma-b"})[1]) == [], "not in the crew service either")
 for kind in ("telemetry", "status"):
     status, answer = a.call("GET", f"/shopfloor/machines/{ids['firma-b']}/{kind}?tenant_id=firma-b")
@@ -193,8 +260,8 @@ for listener in listeners:
     listener.start()
 time.sleep(3)
 check(seen_a[:2] == [("status", 200), {"status": "connected", "tenant_id": "firma-a"}], "opens for the logged-in customer", seen_a[:2])
-box("POST", "/v1/telemetry", {"box_id": "box-firma-a", "machine_id": ids["firma-a"], "telemetry": {"temperature": 41.5, "status": "ok"}})
-box("PATCH", f"/v1/machines/{ids['firma-a']}/status", {"tenant_id": "firma-a", "status": "warning"})
+box("POST", "/v1/telemetry", {"machine_id": ids["firma-a"], "telemetry": {"temperature": 41.5, "status": "ok"}}, key=KEYS["box-firma-a"])
+box("PATCH", f"/v1/machines/{ids['firma-a']}/status", {"status": "warning"}, key=KEYS["box-firma-a"])
 a.call("PATCH", f"/crew/{anna}", {"clearance_level": 3})
 time.sleep(2)
 check([e["type"] for e in seen_a[2:] if "type" in e] == ["telemetry_update", "status_update", "crew_event"], "firma-a sees measurements, status and crew live", seen_a)

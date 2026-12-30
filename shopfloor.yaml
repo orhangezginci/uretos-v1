@@ -6,10 +6,17 @@ networks:
   default:
     name: uretos-shopfloor
 
+volumes:
+  box-01:
+  box-02:
+
 services:
   connector-box-01:
     build: ./services/connector-box-poller
     container_name: uretos-connector-box-01
+    mac_address: AA:BB:CC:DD:EE:01  # so steht sie auch in uretOS
+    volumes:
+      - box-01:/data  # Schlüssel der Box
     environment:
       - GATEWAY_URL=http://host.docker.internal:8080
       - BOX_HARDWARE_ID=sim-box-01
@@ -19,12 +26,12 @@ services:
     networks:
       - default
     restart: unless-stopped
-    depends_on:
-      shopfloor-initializer:
-        condition: service_completed_successfully
   connector-box-02:
     build: ./services/connector-box-poller
     container_name: uretos-connector-box-02
+    mac_address: AA:BB:CC:DD:EE:02  # so steht sie auch in uretOS
+    volumes:
+      - box-02:/data  # Schlüssel der Box
     environment:
       - GATEWAY_URL=http://host.docker.internal:8080
       - BOX_HARDWARE_ID=sim-box-02
@@ -34,10 +41,6 @@ services:
     networks:
       - default
     restart: unless-stopped
-    depends_on:
-      shopfloor-initializer:
-        condition: service_completed_successfully
-        
   # --- OPC-UA MASCHINEN-SIMULATOREN ---
   machine-lathe-01:
     build: ./tools/opc-machine-sim
@@ -158,37 +161,3 @@ services:
     networks:
       - default
     restart: unless-stopped
-
-  shopfloor-initializer:
-    image: python:3.11-slim
-    container_name: uretos-shopfloor-initializer
-    volumes:
-      - ./shopfloor.yaml:/app/shopfloor.yaml
-      - ./scripts/register_full_shopfloor.py:/app/register_full_shopfloor.py
-    working_dir: /app
-    environment:
-      - GATEWAY_URL=http://host.docker.internal:8080
-      - YAML_FILE=shopfloor.yaml
-    extra_hosts:
-      - host.docker.internal:host-gateway
-    command:
-      - sh
-      - -c
-      - |
-        python3 -c "
-        import time, urllib.request
-        print('Warte auf Gateway-API (/healthz)...')
-        while True:
-            try:
-                if urllib.request.urlopen('http://host.docker.internal:8080/healthz', timeout=2).status == 200:
-                    print('Gateway ist erreichbar!')
-                    break
-            except Exception:
-                pass
-            time.sleep(2)
-        "
-        echo "Installiere requests..."
-        pip install --no-cache-dir requests --quiet
-        python3 register_full_shopfloor.py
-    networks:
-      - default

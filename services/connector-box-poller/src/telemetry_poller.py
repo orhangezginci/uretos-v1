@@ -5,11 +5,12 @@ import logging
 import math
 import os
 import re
-import time
 from collections import deque
 
 import requests
 from asyncua import Client, ua
+
+from box_identity import auth_headers
 
 # 1. Grundlegendes Logging konfigurieren
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
@@ -54,39 +55,6 @@ POWER_ON_DURATION_NAMES = ["PowerOnDuration"]
 MACHINERY_ITEM_STATE_NAMES = ["MachineryItemState"]
 MACHINERY_OPERATION_MODE_NAMES = ["MachineryOperationMode"]
 MAX_SEARCH_DEPTH = 4
-
-
-def bootstrap_configuration() -> tuple[str, str]:
-    """
-    Führt beim Start einen Zero-Touch-Handshake mit dem Gateway durch,
-    um die zugewiesene Tenant-ID und Box-ID dynamisch zu ermitteln.
-    """
-    handshake_url = f"{BASE_GATEWAY_URL}/v1/connector-boxes/handshake"
-
-    log.info(
-        "Starting runtime bootstrap (Handshake) with gateway at %s for hardware_id=%s...",
-        handshake_url,
-        BOX_HARDWARE_ID,
-    )
-
-    while True:
-        try:
-            response = requests.post(handshake_url, json={"hardware_id": BOX_HARDWARE_ID}, timeout=3)
-            if response.status_code == 200:
-                data = response.json()
-                tenant_id = data.get("tenant_id")
-                box_id = data.get("box_id")
-                log.info("Bootstrap successful! Assigned Tenant: %s, Box-ID: %s", tenant_id, box_id)
-                return tenant_id, box_id
-            log.warning(
-                "Handshake pending or rejected (%s: %s). Retrying in 5s...",
-                response.status_code,
-                response.text,
-            )
-        except Exception as exc:
-            log.warning("Gateway not reachable during bootstrap (%s). Retrying in 5s...", exc)
-
-        time.sleep(5)
 
 
 # Antworten, die "Verbindung oder Sitzung weg" bedeuten, nicht "diesen Wert gibt es nicht"
@@ -374,8 +342,6 @@ def normalize_machine_status(raw_val, device_health: bool = False) -> tuple[str 
 
 
 def send_telemetry(
-    tenant_id: str,
-    box_id: str,
     machine_id: str,
     temp_val: float | None = None,
     parts_val: int | None = None,
@@ -413,12 +379,10 @@ def send_telemetry(
         return
 
     payload = {
-        "tenant_id": tenant_id,
-        "box_id": box_id,
         "machine_id": machine_id,
         "telemetry": telemetry_data,
     }
-    response = requests.post(TELEMETRY_URL, json=payload, timeout=3)
+    response = requests.post(TELEMETRY_URL, json=payload, headers=auth_headers(), timeout=3)
     if response.status_code != 200:
         log.warning(
             "Gateway hat Telemetrie abgelehnt für %s: %s - %s",
@@ -429,18 +393,16 @@ def send_telemetry(
 
 
 def send_status_update(
-    tenant_id: str,
     machine_id: str,
     status: str,
     error_code: str | None,
 ) -> bool:
     status_url = f"{BASE_GATEWAY_URL}/v1/machines/{machine_id}/status"
     payload = {
-        "tenant_id": tenant_id,
         "status": status,
         "error_code": error_code,
     }
-    response = requests.patch(status_url, json=payload, timeout=3)
+    response = requests.patch(status_url, json=payload, headers=auth_headers(), timeout=3)
     if response.status_code != 200:
         log.warning(
             "Gateway hat Status-Update abgelehnt für %s (%s): %s - %s",
@@ -454,7 +416,7 @@ def send_status_update(
 
 
 async def poll_loop(
-    tenant_id: str, box_id: str, machine_id: str, node_name: str, opc_endpoint: str, node_id: str | None = None
+    machine_id: str, node_name: str, opc_endpoint: str, node_id: str | None = None
 ):
     last_reported_status_key: tuple[str, str | None] | None = None
 
@@ -509,8 +471,6 @@ async def poll_loop(
 
                         # 1. Messwerte an /v1/telemetry senden
                         send_telemetry(
-                            tenant_id,
-                            box_id,
                             machine_id,
                             temp_val,
                             parts_val=parts_val,
@@ -526,7 +486,7 @@ async def poll_loop(
                         # 2. Statuswechsel nur bei Änderung an PATCH /v1/machines/<id>/status melden
                         status_key = (mapped_status, error_code)
                         if mapped_status and status_key != last_reported_status_key:
-                            if send_status_update(tenant_id, machine_id, mapped_status, error_code):
+                            if send_status_update(machine_id, mapped_status, error_code):
                                 last_reported_status_key = status_key
                                 log.info(
                                     "Statuswechsel gesendet [%s] -> %s (code=%s)",
@@ -570,5 +530,4 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     log.info("Initialisiere uretOS Telemetrie-Poller für Maschine %s bei %s", args.machine, args.endpoint)
-    tenant_id, box_id = bootstrap_configuration()
-    asyncio.run(poll_loop(tenant_id, box_id, args.machine, args.node_name or args.machine, args.endpoint, args.node_id))
+    asyncio.run(poll_loop(args.machine, args.node_name or args.machine, args.endpoint, args.node_id))
