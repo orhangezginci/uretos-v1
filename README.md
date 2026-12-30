@@ -532,7 +532,7 @@ uretOS in its current state belongs on a development computer or in a closed tes
 - **Machines of other boxes.** The gateway does not check yet whether a machine belongs to the box that reports it. This only concerns boxes of the same customer.
 - **HTTPS.** The login cookies are sent without encryption until uretOS runs behind HTTPS. Then set `AUTH_COOKIE_SECURE=true` and `AUTH_ALLOWED_ORIGINS` to the addresses of the browser modules.
 - **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
-- **Development passwords.** Broker, databases and the token secret use values that are public in this repository.
+- **Development passwords.** RabbitMQ and the system database use passwords that are public in this repository. The key that signs the logins is not one of them: `auth-api` creates it at its first start and keeps it in the Docker volume `auth-data`.
 - **Administration on the server.** The Traefik dashboard has no password, and RabbitMQ and the system database use the development passwords. Their ports are closed to other computers, but every program on the uretOS computer can use them.
 - **Docker access.** `tenant-provisioning-service` creates containers through a Docker proxy. Whoever controls that proxy controls the host.
 - **No encryption.** HTTP, RabbitMQ and OPC UA connections are unencrypted.
