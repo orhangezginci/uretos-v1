@@ -91,10 +91,10 @@ class OpcUaMdnsListener(ServiceListener):
             return list(dict.fromkeys(self._endpoints[k] for k in sorted(self._endpoints)))
 
 
-def perform_handshake() -> tuple[bool, int, str, Optional[str]]:
+def perform_handshake() -> tuple[bool, int, str, int]:
     """
     Führt Handshake (und bei Bedarf initiales Pairing) mit der Gateway-API aus.
-    Liefert (erfolgreich, erlaubtes_maschinenlimit, lizenz_status, tenant_id).
+    Liefert (erfolgreich, erlaubtes_maschinenlimit, lizenz_status, Anzahl gepairter Boxen des Kunden).
     """
     try:
         resp = requests.post(
@@ -119,23 +119,23 @@ def perform_handshake() -> tuple[bool, int, str, Optional[str]]:
 
         if resp.status_code == 200:
             data = resp.json()
-            tenant_id = data.get("tenant_id")
+            boxes = max(1, int(data.get("paired_boxes", 1)))
             licensing = data.get("licensing", {})
             raw_limit = int(licensing.get("max_machines", HARD_MAX_MACHINES))
             license_status = licensing.get("status", "active")
 
             if license_status != "active":
-                return True, 0, license_status, tenant_id
+                return True, 0, license_status, boxes
 
             allowed_limit = max(0, min(raw_limit, HARD_MAX_MACHINES))
-            return True, allowed_limit, license_status, tenant_id
+            return True, allowed_limit, license_status, boxes
 
         log.warning("Gateway-Handshake fehlgeschlagen mit Status %s", resp.status_code)
-        return False, 0, "unreachable", None
+        return False, 0, "unreachable", 1
 
     except Exception as exc:
         log.warning("Gateway nicht erreichbar (%s)", exc)
-        return False, 0, "unreachable", None
+        return False, 0, "unreachable", 1
 
 
 def stop_all_workers(active_workers: dict[str, subprocess.Popen]) -> None:
@@ -240,21 +240,6 @@ def register_machines(machines: list) -> tuple[str, str, list[str]]:
         if code == "box_limit_reached":
             return "limit", resp.text, []
     return "error", f"HTTP {resp.status_code}: {resp.text[:200]}", []
-
-
-def count_paired_boxes(tenant_id: Optional[str]) -> int:
-    """Anzahl gepairter Boxen im Tenant (mindestens 1). Fällt bei Fehlern auf 1 zurück."""
-    try:
-        resp = requests.get(f"{GATEWAY_URL}/v1/connector-boxes", timeout=10)
-        if resp.status_code != 200:
-            return 1
-        n = sum(
-            1 for b in resp.json()
-            if b.get("status") == "paired" and (tenant_id is None or b.get("tenant_id") == tenant_id)
-        )
-        return max(1, n)
-    except Exception:
-        return 1
 
 
 def claim_target(total_machines: int, boxes: int, limit: int, uptime_seconds: float) -> int:
@@ -386,14 +371,14 @@ def main() -> None:
     log.info("Warte auf Pairing-Handshake für Box: %s", HARDWARE_ID)
     paired = False
     max_licensed_machines = 0
-    tenant_id: Optional[str] = None
+    boxes = 1  # gepairte Boxen des Kunden, diese eingeschlossen
 
     while not paired:
-        ok, limit, status, tid = perform_handshake()
+        ok, limit, status, paired_boxes = perform_handshake()
         if ok:
             paired = True
             max_licensed_machines = limit
-            tenant_id = tid
+            boxes = paired_boxes
             log.info(
                 "Handshake abgeschlossen für Box %s (Lizenzstatus: %s, max_machines: %d)",
                 HARDWARE_ID,
@@ -414,7 +399,7 @@ def main() -> None:
         while True:
             try:
                 # Periodischer Handshake, damit Lizenzänderungen / Sperrungen (0) im Betrieb greifen
-                ok, limit, status, tid = perform_handshake()
+                ok, limit, status, paired_boxes = perform_handshake()
                 if ok:
                     if limit != max_licensed_machines:
                         log.info(
@@ -424,7 +409,7 @@ def main() -> None:
                             status,
                         )
                     max_licensed_machines = limit
-                    tenant_id = tid or tenant_id
+                    boxes = paired_boxes
 
                 if max_licensed_machines == 0:
                     log.warning(
@@ -451,7 +436,6 @@ def main() -> None:
                 now = time.monotonic()
                 sync_owned_machines(owned, discovered)
 
-                boxes = count_paired_boxes(tenant_id)
                 target = claim_target(len(discovered), boxes, max_licensed_machines, now - started_at)
                 if now - started_at >= INITIAL_CLAIM_DELAY_SECONDS:
                     claim_new_machines(owned, discovered, target, taken_at, now)

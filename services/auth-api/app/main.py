@@ -315,7 +315,8 @@ def me():
 def check():
     """Traefik asks this before it lets a request through to another service (forwardAuth), and hands the
     X-Uretos-* headers on. Without RabbitMQ, because it runs for every single request.
-    ?role=... lets only this role in."""
+    ?role=... lets only this role in, ?only=customers everybody who belongs to a customer.
+    A window that still shows another customer says so in X-Expected-Tenant and is refused."""
     origin = request.headers.get("Origin")
     if origin and origin not in ALLOWED_ORIGINS and request.headers.get("X-Forwarded-Method") not in ("GET", "HEAD"):
         raise Refused(403, "origin_not_allowed", "This website may not use the login.")
@@ -325,12 +326,16 @@ def check():
     if claims["must_change_password"]:
         raise Refused(403, "password_change_required", "Please choose your own password first.")
     role = request.args.get("role")
-    if role is not None and claims["role"] != role:
+    if (role is not None and claims["role"] != role) or (
+            request.args.get("only") == "customers" and claims["tenant"] == SYSTEM_TENANT):
         raise Refused(403, "not_allowed", "You are not allowed to do this.")
+    if request.headers.get("X-Expected-Tenant", claims["tenant"]) != claims["tenant"]:
+        raise Refused(409, "other_customer", "Another customer is logged in.")
     response = app.response_class(status=204)
     response.headers["X-Uretos-Tenant"] = claims["tenant"]
     response.headers["X-Uretos-User"] = claims["sub"]
     response.headers["X-Uretos-Role"] = claims["role"]
+    response.headers["X-Uretos-Expires"] = str(claims["exp"])  # an open stream must not outlive the token
     return response
 
 

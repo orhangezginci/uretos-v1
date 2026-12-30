@@ -10,7 +10,7 @@ Verifies:
    used to echo the incoming (always "system") tenantid instead.
 3. The registered machines list matches what was sent.
 
-Picks an existing connector box via gateway-api (GET /v1/connector-boxes) so
+Picks an existing connector box via operator_cli.py of admin-api so
 the test doesn't need a hardcoded hardware_id - create at least one box via
 the admin panel first.
 
@@ -20,17 +20,16 @@ Usage:
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import time
 import uuid
 from datetime import datetime, timezone
 
 import pika
-import requests
 
 RABBITMQ_URL = "amqp://uretos:uretos_dev_pass@localhost:5672/"
 EXCHANGE = "uretos.events"
-GATEWAY_URL = "http://localhost:8080"
 TIMEOUT_SECONDS = 20
 
 
@@ -50,9 +49,8 @@ def build_command_envelope(hardware_id: str, machines: list[dict], correlation_i
 
 
 def pick_connector_box() -> dict:
-    response = requests.get(f"{GATEWAY_URL}/v1/connector-boxes", timeout=10)
-    response.raise_for_status()
-    boxes = response.json()
+    boxes = json.loads(subprocess.run(["docker", "compose", "exec", "-T", "admin-api", "python", "operator_cli.py", "boxes"],
+                                      capture_output=True, text=True, check=True).stdout)
     if not boxes:
         print("[test] FAIL - no connector boxes exist yet. Create one via the admin panel first.")
         sys.exit(1)

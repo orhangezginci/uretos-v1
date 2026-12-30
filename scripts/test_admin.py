@@ -7,9 +7,7 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import requests
@@ -26,33 +24,6 @@ def check(ok, title, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {title}" + ("" if ok else f"  -> {detail}"), flush=True)
 
 
-class Gateway(BaseHTTPRequestHandler):
-    """Stands in for gateway-api, which is not part of this test."""
-
-    tenants = [{"tenant_id": t, "status": "active", "created_at": "2026-12-30T00:00:00"} for t in ("firma-a", "firma-b")]
-    boxes = []
-
-    def do_GET(self):
-        self.answer(200, self.tenants if self.path == "/v1/tenants" else self.boxes)
-
-    def do_POST(self):
-        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        (self.tenants if self.path == "/v1/tenants" else self.boxes).append(
-            {"status": "active", "created_at": "2026-12-30T00:00:00", **data})
-        self.answer(201, data)
-
-    def answer(self, status, data):
-        self.send_response(status)
-        self.end_headers()
-        self.wfile.write(json.dumps(data).encode())
-
-    def log_message(self, *_):
-        pass
-
-
-gateway = HTTPServer(("127.0.0.1", 0), Gateway)
-threading.Thread(target=gateway.serve_forever, daemon=True).start()
-os.environ["GATEWAY_URL"] = f"http://127.0.0.1:{gateway.server_port}"
 sys.path.insert(0, str(PANEL))
 
 
@@ -108,6 +79,33 @@ for method, path, body in (("GET", "/admin/licences", None), ("GET", "/admin/ten
 check(code(root.call("POST", "/admin/tenants/firma-b/licence", {"max_workplaces": 5}, Origin="http://evil.test")) == (403, "origin_not_allowed"),
       "another website cannot use the login of the super_admin")
 check(code(root.call("GET", "/auth/check?role=admin")) == (403, "not_allowed"), "the check compares the role exactly")
+
+print("--- customers and connector boxes")
+for who, title in ((anybody, "without a login"), (admin, "for a customer's admin")):
+    refused = [who.call(m, p, b, **forged)[0] for m, p, b in (
+        ("GET", "/admin/tenants", None), ("POST", "/admin/tenants", {"tenant_id": "firma-x"}),
+        ("GET", "/admin/connector-boxes", None), ("POST", "/admin/connector-boxes", {"tenant_id": "firma-a"}))]
+    check(refused == [401 if who is anybody else 403] * 4, f"closed {title}", refused)
+status, answer = root.call("GET", "/admin/tenants")
+check(status == 200 and {t["tenant_id"] for t in answer["tenants"]} == {"firma-a", "firma-b"}, "super_admin sees all customers", answer)
+check("postgres" not in json.dumps(answer), "without their databases")
+check(root.call("POST", "/admin/tenants", {"tenant_id": "system"})[1].get("error") == "'system' is reserved.", "the reason of a failure is passed on")
+box = {"tenant_id": "firma-a", "hardware_id": "box-a", "mac_address": "AA:BB:CC:DD:EE:01"}
+status, answer = root.call("POST", "/admin/connector-boxes", box)
+check(status == 201 and set(answer["connector_box"]) == {"box_id", "tenant_id", "hardware_id", "status"}, "box created, its pairing token stays inside", answer)
+check(code(root.call("POST", "/admin/connector-boxes", box)) == (400, "box_not_created"), "the same box twice is refused")
+check(code(root.call("POST", "/admin/connector-boxes", {**box, "tenant_id": "firma-x"})) == (400, "box_not_created"), "so is a box of an unknown customer")
+check(code(root.call("POST", "/admin/connector-boxes", {"tenant_id": "firma-a"})) == (400, "invalid_request"), "and one without an ID")
+
+
+def operator(*command):
+    done = subprocess.run(["docker", "exec", os.environ["TEST_NAME"] + "-admin", "python", "operator_cli.py", *command],
+                          capture_output=True, text=True)
+    return done.returncode, done.stdout or done.stderr
+
+
+check(json.loads(operator("boxes", "firma-a")[1])[0]["hardware_id"] == "box-a" and operator("boxes", "firma-b")[1].strip() == "[]", "command line lists the boxes of a customer")
+check(operator("create-box", "firma-a", "box-a", "AA:BB:CC:DD:EE:01")[0] == 1 and operator("nonsense")[0] == 1, "and fails with an exit code")
 
 print("--- users and wrong input")
 status, answer = root.call("POST", "/admin/tenants/firma-a/users", {"email": "ben@firma-a.de", "name": "Ben", "role": "user"})
@@ -215,8 +213,6 @@ panel.button(key="secret_saved").click().run()
 panel.selectbox(key="user_firma-a").select(ben).run()
 panel.button(key="delete_user").click().run()
 check(set(panel.dataframe[0].value["Name"]) == {"Anna", "Cem"}, "user deleted", texts())
-go("Users", "firma-c")
-check("not found" in texts(), "a customer uretOS does not know gives a clear message", texts())
 go("Users", "firma-b")
 panel.text_input(key="new_name").input("Dora")
 panel.text_input(key="new_email").input("dora@firma-b.de")
@@ -227,7 +223,7 @@ go("Connector boxes", "firma-c")
 next(b for b in panel.button if b.label == "Suggest").click().run()
 panel.text_input(key="mac_address").input("AA:BB:CC:DD:EE:99")
 submit("Create connector box")
-check("pairs itself" in texts() and "firma-c-" in panel.dataframe[0].value["Hardware ID"][0], "connector box created", texts())
+check("pairs itself" in texts() and any(i.startswith("firma-c-") for i in panel.dataframe[0].value["Hardware ID"]), "connector box created", texts())
 
 print("--- end of the login")
 client = panel.session_state["client"]

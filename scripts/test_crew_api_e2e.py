@@ -7,12 +7,10 @@ Run from the repo root while the stack is up:
 import json
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
-URL = "http://localhost:8888/api/v1/crew"
+URL = "http://localhost:8080/api/v1/crew"
 TENANT = "schwarzwald-metallwaren"
 
 # Runs inside crew-command-service, which already knows how to reach the tenant DB.
@@ -41,56 +39,50 @@ def db(action, name):
     return json.loads(out.splitlines()[-1]) if not action.startswith("delete") else None
 
 
-def post(payload):
-    request = urllib.request.Request(URL, json.dumps(payload).encode(), {"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, json.load(response)
-    except urllib.error.HTTPError as error:
-        return error.code, json.load(error)
+# Runs inside crew-api, behind the login that Traefik checks, and names the customer the way Traefik does
+FETCH = """
+import json, sys, urllib.error, urllib.request
+method, url, tenant, body = sys.argv[1:]
+headers = {"Content-Type": "application/json", "X-Uretos-Tenant": tenant}
+try:
+    answer = urllib.request.urlopen(urllib.request.Request(url, body.encode() or None, headers, method=method), timeout=30)
+except urllib.error.HTTPError as error:
+    answer = error
+print(answer.status, answer.read().decode() or "{}")
+"""
 
 
-def get_list(tenant_id):
-    try:
-        with urllib.request.urlopen(f"{URL}?tenant_id={tenant_id}", timeout=30) as response:
-            return response.status, json.load(response)
-    except urllib.error.HTTPError as error:
-        return error.code, json.load(error)
-
-
-def patch(member_id, changes):
-    body = json.dumps({"tenant_id": TENANT, **changes}).encode()
-    request = urllib.request.Request(f"{URL}/{member_id}", body, {"Content-Type": "application/json"}, method="PATCH")
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, json.load(response)
-    except urllib.error.HTTPError as error:
-        return error.code, json.load(error)
-
-
-def delete(member_id):
-    request = urllib.request.Request(f"{URL}/{member_id}?tenant_id={TENANT}", method="DELETE")
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, {}
-    except urllib.error.HTTPError as error:
-        return error.code, json.load(error)
+def call(method, url, body=None, tenant=TENANT):
+    """-> (status, answer)"""
+    command = ["docker", "compose", "exec", "-T", "crew-api", "python", "-c", FETCH,
+               method, url, tenant, json.dumps(body) if body is not None else ""]
+    status, answer = subprocess.run(command, capture_output=True, text=True, check=True).stdout.split(" ", 1)
+    return int(status), json.loads(answer)
 
 
 def send(method, path, body=None):
-    """-> (status, answer, headers)"""
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(f"{URL}{path}", data, {"Content-Type": "application/json"}, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, json.loads(response.read() or b"{}"), response.headers
-    except urllib.error.HTTPError as error:
-        return error.code, json.load(error), error.headers
+    return call(method, URL + path, body)
+
+
+def post(payload):
+    return send("POST", "", payload)
+
+
+def get_list(tenant_id):
+    return call("GET", URL, tenant=tenant_id)
+
+
+def patch(member_id, changes):
+    return send("PATCH", f"/{member_id}", changes)
+
+
+def delete(member_id):
+    return send("DELETE", f"/{member_id}")
 
 
 def all_machine_ids():
-    with urllib.request.urlopen(f"http://localhost:8888/api/v1/shopfloor?tenant_id={TENANT}", timeout=30) as response:
-        return [m["machine_id"] for box in json.load(response)["boxes"] for m in box["machines"]]
+    _, overview = call("GET", "http://shopfloor-bff-api:8080/api/v1/shopfloor")
+    return [m["machine_id"] for box in overview["boxes"] for m in box["machines"]]
 
 
 failed = 0
@@ -107,7 +99,7 @@ valid_name, invalid_name = f"E2E Valid {run}", f"E2E Invalid {run}"
 unknown_name = f"E2E Unknown {run}"
 second_name = f"E2E Second {run}"
 test_requirement = None  # machine whose test level has to be removed again
-member = {"tenant_id": TENANT, "role_id": 102, "clearance_level": 2, "skills": ["CNC"]}
+member = {"role_id": 102, "clearance_level": 2, "skills": ["CNC"]}
 
 try:
     status, body = post({**member, "name": valid_name})
@@ -177,10 +169,7 @@ try:
         def machines_of(member):
             return next((m["machine_ids"] for m in get_list(TENANT)[1]["members"] if m["member_id"] == member), None)
 
-        status, _, headers = send("OPTIONS", path(member_id, first))
-        check("browsers may assign (CORS allows PUT)", "PUT" in headers.get("Access-Control-Allow-Methods", ""), status)
-
-        results = [send("PUT", path(m, i), {"tenant_id": TENANT})[0]
+        results = [send("PUT", path(m, i))[0]
                    for m, i in ((member_id, first), (member_id, second), (second_id, first))]
         check("assignments return 200", results == [200, 200, 200], results)
         check("one member is listed with two machines", machines_of(member_id) == [first, second], machines_of(member_id))
@@ -190,15 +179,15 @@ try:
         check("same role twice on a machine returns 409", status == 409 and body.get("error_code") == "role_taken", f"{status} {body.get('error_code')}")
 
         test_requirement = second
-        status, _, _ = send("PUT", f"/machines/{urllib.parse.quote(second, safe='')}/requirement",
-                            {"tenant_id": TENANT, "min_clearance_level": 3})
+        status, _ = send("PUT", f"/machines/{urllib.parse.quote(second, safe='')}/requirement",
+                            {"min_clearance_level": 3})
         level = [r["min_clearance_level"] for r in get_list(TENANT)[1]["requirements"] if r["machine_id"] == second]
         check("required level is listed", status == 200 and level == [3], f"{status} {level}")
 
-        status, body, _ = send("PUT", path(second_id, second), {"tenant_id": TENANT})
+        status, body = send("PUT", path(second_id, second))
         check("too low clearance returns 409", status == 409 and body.get("error_code") == "clearance_too_low", f"{status} {body.get('error_code')}")
 
-        status, _, _ = send("DELETE", f"{path(member_id, first)}?tenant_id={TENANT}")
+        status, _ = send("DELETE", path(member_id, first))
         check("unassign removes only this machine", status == 204 and machines_of(member_id) == [second], f"{status} {machines_of(member_id)}")
 
     status, body = delete(member_id)

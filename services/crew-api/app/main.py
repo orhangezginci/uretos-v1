@@ -3,6 +3,7 @@ crew-api
 
 REST interface of the crew management module. No database access and no business rules:
 it sends commands and queries over RabbitMQ and returns the reply as the HTTP response.
+Traefik checks the login and tells the customer in X-Uretos-Tenant.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ import time
 import uuid
 
 import pika
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 
 from cloudevents import build_envelope
 
@@ -44,13 +45,13 @@ ERROR_STATUS = {
 app = Flask(__name__)
 
 
-@app.after_request
-def _add_cors_headers(response):
-    """Allow the crew cockpit POC (and other same-origin UI clients) to call this API."""
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Accept"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-    return response
+@app.before_request
+def _read_customer():
+    """Traefik lets nobody through without a login and hands on the customer. Never taken from the request itself."""
+    g.tenant_id = request.headers.get("X-Uretos-Tenant")
+    if not g.tenant_id and request.path != "/api/v1/crew/healthz":
+        return jsonify({"error": "Please log in.", "error_code": "not_logged_in"}), 401
+    return None
 
 
 def publish_command_and_wait(command_type: str, data: dict, tenant_id: str, success_type: str, failure_type: str):
@@ -142,12 +143,8 @@ def healthz():
 
 @app.route("/api/v1/crew", methods=["GET"])
 def list_crew():
-    tenant_id = request.args.get("tenant_id")
-    if not tenant_id:
-        return jsonify({"error": "'tenant_id' is required."}), 400
-
     try:
-        reply = query_rpc("uretos.crew.query.list", {"tenant_id": tenant_id}, tenant_id)
+        reply = query_rpc("uretos.crew.query.list", {"tenant_id": g.tenant_id}, g.tenant_id)
     except pika.exceptions.AMQPError:
         log.exception("RabbitMQ not reachable")
         return jsonify({"error": "Message broker not reachable."}), 503
@@ -169,15 +166,11 @@ def create_member():
     if not isinstance(body, dict):
         return jsonify({"error": "A JSON object is required."}), 400
 
-    tenant_id = body.pop("tenant_id", None)
-    if not isinstance(tenant_id, str) or not tenant_id:
-        return jsonify({"error": "'tenant_id' is required."}), 400
-
     try:
         reply = publish_command_and_wait(
             "uretos.crew.command.create",
             body,
-            tenant_id,
+            g.tenant_id,
             "uretos.crew.event.created",
             "uretos.crew.event.create_failed",
         )
@@ -202,15 +195,11 @@ def update_member(member_id):
     if not isinstance(body, dict):
         return jsonify({"error": "A JSON object is required."}), 400
 
-    tenant_id = body.pop("tenant_id", None)
-    if not isinstance(tenant_id, str) or not tenant_id:
-        return jsonify({"error": "'tenant_id' is required."}), 400
-
     try:
         reply = publish_command_and_wait(
             "uretos.crew.command.update",
             {**body, "member_id": member_id},  # the id in the URL wins
-            tenant_id,
+            g.tenant_id,
             "uretos.crew.event.updated",
             "uretos.crew.event.update_failed",
         )
@@ -231,15 +220,11 @@ def update_member(member_id):
 
 @app.route("/api/v1/crew/<member_id>", methods=["DELETE"])
 def delete_member(member_id):
-    tenant_id = request.args.get("tenant_id")
-    if not tenant_id:
-        return jsonify({"error": "'tenant_id' is required."}), 400
-
     try:
         reply = publish_command_and_wait(
             "uretos.crew.command.delete",
             {"member_id": member_id},
-            tenant_id,
+            g.tenant_id,
             "uretos.crew.event.deleted",
             "uretos.crew.event.delete_failed",
         )
@@ -281,36 +266,24 @@ def run_crew_command(command: str, data: dict, tenant_id: str, success: str, fai
 
 @app.route("/api/v1/crew/<member_id>/machines/<machine_id>", methods=["PUT"])
 def assign_machine(member_id, machine_id):
-    tenant_id = (request.get_json(silent=True) or {}).get("tenant_id")
-    if not isinstance(tenant_id, str) or not tenant_id:
-        return jsonify({"error": "'tenant_id' is required."}), 400
-
     _, error = run_crew_command(
-        "assign", {"member_id": member_id, "machine_id": machine_id}, tenant_id, "assigned", "assign_failed")
+        "assign", {"member_id": member_id, "machine_id": machine_id}, g.tenant_id, "assigned", "assign_failed")
     return error or (jsonify({"assignment": {"member_id": member_id, "machine_id": machine_id}}), 200)
 
 
 @app.route("/api/v1/crew/<member_id>/machines/<machine_id>", methods=["DELETE"])
 def unassign_machine(member_id, machine_id):
-    tenant_id = request.args.get("tenant_id")
-    if not tenant_id:
-        return jsonify({"error": "'tenant_id' is required."}), 400
-
     _, error = run_crew_command(
-        "unassign", {"member_id": member_id, "machine_id": machine_id}, tenant_id, "unassigned", "unassign_failed")
+        "unassign", {"member_id": member_id, "machine_id": machine_id}, g.tenant_id, "unassigned", "unassign_failed")
     return error or ("", 204)
 
 
 @app.route("/api/v1/crew/machines/<machine_id>/requirement", methods=["PUT"])
 def set_requirement(machine_id):
     body = request.get_json(silent=True) or {}
-    tenant_id = body.get("tenant_id")
-    if not isinstance(tenant_id, str) or not tenant_id:
-        return jsonify({"error": "'tenant_id' is required."}), 400
-
     level = body.get("min_clearance_level")
     _, error = run_crew_command(
-        "set_requirement", {"machine_id": machine_id, "min_clearance_level": level}, tenant_id,
+        "set_requirement", {"machine_id": machine_id, "min_clearance_level": level}, g.tenant_id,
         "requirement_set", "set_requirement_failed")
     return error or (jsonify({"requirement": {"machine_id": machine_id, "min_clearance_level": level}}), 200)
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Abschlussreport des virtuellen Shopfloors. Quelle der Wahrheit ist das Gateway (Boxen + zugewiesene Maschinen).
+Abschlussreport des virtuellen Shopfloors. Boxen und zugewiesene Maschinen kommen von uretOS.
 
 Aufruf durch start.sh, Konfiguration per Umgebungsvariablen:
-  GATEWAY_URL, TENANT_ID     Gateway und Tenant
+  TENANT_ID                  Tenant
   POLLERS                    "hardware_id=container ..." (laeuft fuer jede Box ein Poller-Container?)
   TOPOLOGY                   JSON von scripts/shopfloor_topology.py (Boxen, OPC-Server, erwartete Maschinen)
   EXPECTED, SCENARIO         erwartete Maschinenzahl und Szenarioname
@@ -15,14 +15,12 @@ import json
 import os
 import subprocess
 import sys
-import urllib.request
 from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from shopfloor_topology import norm_machine_name as norm  # noqa: E402
 
-gw = os.environ["GATEWAY_URL"].rstrip("/")
 tenant = os.environ["TENANT_ID"]
 scenario = os.environ.get("SCENARIO", "single")
 expected = int(os.environ.get("EXPECTED") or 0)
@@ -31,9 +29,13 @@ servers = topo.get("servers", [])
 warnings = []
 
 
-def get(path):
-    with urllib.request.urlopen(gw + path, timeout=15) as r:
-        return json.load(r)
+def operator(*command):
+    """Fragt uretOS über admin-api, ohne Anmeldung, weil es auf dem Server läuft."""
+    done = subprocess.run(["docker", "compose", "exec", "-T", "admin-api", "python", "operator_cli.py", *command],
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip()[-200:])
+    return json.loads(done.stdout)
 
 
 def first(d, keys, default="?"):
@@ -45,14 +47,13 @@ def first(d, keys, default="?"):
 
 
 try:
-    boxes = sorted((b for b in get("/v1/connector-boxes") if b.get("tenant_id") == tenant),
-                   key=lambda b: str(b.get("hardware_id")))
+    boxes = sorted(operator("boxes", tenant), key=lambda b: str(b.get("hardware_id")))
 except Exception as exc:
     boxes = []
-    warnings.append(f"Boxen konnten nicht vom Gateway gelesen werden: {exc}")
+    warnings.append(f"Boxen konnten nicht gelesen werden: {exc}")
 
 try:
-    tenant_machines = get(f"/v1/machines?tenant_id={tenant}")
+    tenant_machines = operator("machines", tenant)
 except Exception as exc:
     tenant_machines = []
     warnings.append(f"Maschinenliste konnte nicht gelesen werden: {exc}")
@@ -60,12 +61,7 @@ except Exception as exc:
 NAME_KEYS = ("name", "machine_name", "machine_id", "uid", "id")
 rows = []  # (box, [machines])
 for b in boxes:
-    hw = b.get("hardware_id")
-    try:
-        machines = get(f"/v1/connector-boxes/{hw}/machines")
-    except Exception as exc:
-        machines = []
-        warnings.append(f"Box {hw}: Maschinen konnten nicht gelesen werden ({exc})")
+    machines = [m for m in tenant_machines if str(m.get("box_id")) == str(b.get("box_id"))]
     rows.append((b, machines))
 
 assigned_names = {}
@@ -125,7 +121,6 @@ print("📊 SHOPFLOOR-REPORT")
 print("-" * 60)
 print(f"  Szenario: {scenario}")
 print(f"  Tenant:   {tenant}")
-print(f"  Gateway:  {gw}")
 dist = " : ".join(str(len(m)) for _, m in rows) or "-"
 count_txt = f"{len(tenant_machines)}" + (f" (erwartet: {expected})" if expected else "")
 srv_txt = f" | OPC-Server: {len(servers)}" if servers else ""

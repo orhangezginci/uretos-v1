@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { NotLoggedIn, renewSession } from '../services/session'
+import { NotLoggedIn, onSession, renewSession } from '../services/session'
 
 const RENEW_MS = 10 * 60 * 1000 // die Sitzung gilt 15 Minuten
 const RETRY_MS = 10 * 1000
@@ -30,26 +30,29 @@ export default function SessionGate({ children }) {
       clearTimeout(timer)
       let next = RETRY_MS
       try {
-        const user = await renewSession()
+        await renewSession()
         next = RENEW_MS
-        if (!stopped) setState({ page: 'ready', tenantId: user.tenant_id })
       } catch (err) {
         if (stopped) return
-        if (err instanceof NotLoggedIn) setState({ page: 'logged-out' })
         // Bei einer Störung bleibt ein geöffnetes Modul offen
-        else setState((prev) => (prev.page === 'ready' ? prev : { page: 'unavailable' }))
+        if (!(err instanceof NotLoggedIn)) setState((prev) => (prev.page === 'ready' ? prev : { page: 'unavailable' }))
       } finally {
         running = false
       }
       if (!stopped) timer = setTimeout(check, next)
     }
 
+    // Auch wenn eine Anfrage des Moduls die Sitzung geprüft hat
+    const unsubscribe = onSession((user) => {
+      setState(user ? { page: 'ready', tenantId: user.tenant_id } : { page: 'logged-out' })
+    })
     // Zurück aus der Shell oder dem Ruhezustand: sofort nachsehen
     const onVisible = () => { if (document.visibilityState === 'visible') check() }
     check()
     document.addEventListener('visibilitychange', onVisible)
     return () => {
       stopped = true
+      unsubscribe()
       clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisible)
     }

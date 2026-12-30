@@ -7,18 +7,24 @@ Run from the repo root while the stack is up:
 import json
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 
-URL = "http://localhost:8888/api/v1/shopfloor/lov"
+# Runs inside shopfloor-bff-api, behind the login that Traefik checks
+FETCH = """
+import sys, urllib.error, urllib.request
+request = urllib.request.Request(sys.argv[1], headers={"X-Uretos-Tenant": "schwarzwald-metallwaren"})
+try:
+    answer = urllib.request.urlopen(request, timeout=30)
+except urllib.error.HTTPError as error:
+    answer = error
+print(answer.status, answer.read().decode())
+"""
 
 
 def get(query):
-    try:
-        with urllib.request.urlopen(f"{URL}?{query}", timeout=30) as response:
-            return response.status, json.load(response)
-    except urllib.error.HTTPError as error:
-        return error.code, json.load(error)
+    command = ["docker", "compose", "exec", "-T", "shopfloor-bff-api", "python", "-c", FETCH,
+               f"http://localhost:8080/api/v1/shopfloor/lov?{query}"]
+    status, body = subprocess.run(command, capture_output=True, text=True, check=True).stdout.split(" ", 1)
+    return int(status), json.loads(body)
 
 
 def db_rows(language_code):

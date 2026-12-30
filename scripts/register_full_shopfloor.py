@@ -133,26 +133,22 @@ def build_machine_list(machine_specs):
     """Erzeugt eine Liste von Machine-Dicts aus den geparsten Spezifikationen.
 
     Hinweis: Die Maschinen-Registrierung uebernimmt der Connector-Box-Poller
-    selbst per mDNS-Entdeckung + Autoscan. Dieses Skript registriert nur die
+    selbst per mDNS-Entdeckung + Autoscan. Dieses Skript prueft nur die
     Boxen, um doppelte Maschinen-IDs (Poller nutzt OPC-UA-Knotennamen, dieses
     Skript wuerde urn:uretos:machine:... erzeugen) zu vermeiden.
     """
     return []
 
 
-def register_box(hardware_id: str) -> bool:
-    """Registriert eine Connector-Box am Gateway (korrekter Endpunkt: /v1/connector-boxes)."""
+def check_box(hardware_id: str) -> bool:
+    """Prüft, ob uretOS die Connector-Box kennt. Anlegen kann sie nur der super_admin oder start.sh auf dem Server."""
     import requests
-    payload = {"hardware_id": hardware_id, "tenant_id": TENANT_ID}
     try:
-        resp = requests.post(f"{GATEWAY_URL}/v1/connector-boxes", json=payload, timeout=10)
-        if resp.status_code in (200, 201):
-            print(f"  [OK] Box '{hardware_id}' registriert.")
+        resp = requests.post(f"{GATEWAY_URL}/v1/connector-boxes/handshake", json={"hardware_id": hardware_id}, timeout=30)
+        if resp.status_code in (200, 403):  # 403: angelegt, das Pairing macht die Box beim Start selbst
+            print(f"  [OK] Box '{hardware_id}' ist angelegt.")
             return True
-        if resp.status_code == 400:
-            print(f"  [INFO] Box '{hardware_id}' bereits vorhanden (HTTP 400).")
-            return True
-        print(f"  [WARN] Box '{hardware_id}': HTTP {resp.status_code} - {resp.text}")
+        print(f"  [WARN] Box '{hardware_id}' fehlt in uretOS (HTTP {resp.status_code}). Bitte im Admin-Panel anlegen.")
         return False
     except Exception as exc:
         print(f"  [ERR] Box '{hardware_id}': {exc}")
@@ -203,11 +199,11 @@ def register_full_shopfloor():
     print(f"  Gefunden: {len(boxes)} Box(en), {len(machines)} Maschine(n) in der Topologie definiert.")
     print("  Maschinen-Registrierung ueberlaesst das Skript den Connector-Box-Pollern (mDNS + Autoscan).")
 
-    print(f"1. Registriere Connector-Boxen für Tenant '{TENANT_ID}' am Gateway ...")
+    print(f"1. Prüfe die Connector-Boxen für Tenant '{TENANT_ID}' ...")
     for box in boxes:
-        register_box(box["hardware_id"])
+        check_box(box["hardware_id"])
 
-    print("Virtueller Shopfloor erfolgreich über die Gateway-API eingerichtet!")
+    print("Prüfung abgeschlossen, die Boxen melden ihre Maschinen jetzt selbst.")
 
 
 if __name__ == "__main__":

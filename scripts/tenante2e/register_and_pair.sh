@@ -21,21 +21,7 @@ echo "============================================================"
 
 # 1. Box registrieren
 echo "[1/2] Registriere Box '${HARDWARE_ID}' für Tenant '${TENANT_ID}'..."
-REG_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${GATEWAY_URL}/v1/connector-boxes" \
-     -H "Content-Type: application/json" \
-     -d "{
-         \"hardware_id\": \"${HARDWARE_ID}\",
-         \"mac_address\": \"${MAC_ADDRESS}\",
-         \"tenant_id\": \"${TENANT_ID}\"
-     }")
-
-REG_BODY=$(echo "$REG_RESPONSE" | head -n 1)
-REG_CODE=$(echo "$REG_RESPONSE" | tail -n 1)
-
-echo " -> HTTP Status: ${REG_CODE}"
-echo " -> Antwort:     ${REG_BODY}"
-
-if [ "$REG_CODE" -ne 200 ] && [ "$REG_CODE" -ne 201 ]; then
+if ! docker exec uretos-admin-api python operator_cli.py create-box "$TENANT_ID" "$HARDWARE_ID" "$MAC_ADDRESS"; then
     echo "[FAIL] Registrierung fehlgeschlagen."
     exit 1
 fi

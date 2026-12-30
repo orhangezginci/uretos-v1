@@ -1,10 +1,10 @@
-import { API_BASE } from "../config"
+import { apiFetch, openStream, renewSession } from "./session"
 
 const LOV_CACHE = { roleIdByName: null, loaded: false }
 
 export async function fetchRoleLov() {
   if (LOV_CACHE.loaded && LOV_CACHE.roleIdByName) return LOV_CACHE.roleIdByName
-  const res = await fetch(`${API_BASE}/shopfloor/lov?lov_type=crew_role&lang=en`)
+  const res = await apiFetch(`/shopfloor/lov?lov_type=crew_role&lang=en`)
   if (!res.ok) throw new Error(`lov HTTP ${res.status}`)
   const data = await res.json()
   const map = {}
@@ -17,17 +17,18 @@ export async function fetchRoleLov() {
 }
 
 export async function fetchCrewMembers(tenantId) {
-  const res = await fetch(`${API_BASE}/crew?tenant_id=${encodeURIComponent(tenantId)}`)
+  const res = await apiFetch("/crew", { tenantId })
   if (!res.ok) throw new Error(`crew list HTTP ${res.status}`)
   const data = await res.json()
   return data.members || []
 }
 
 export async function createCrewMember(tenantId, payload) {
-  const res = await fetch(`${API_BASE}/crew`, {
+  const res = await apiFetch(`/crew`, {
+    tenantId,
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tenant_id: tenantId, ...payload }),
+    body: JSON.stringify(payload),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -38,10 +39,11 @@ export async function createCrewMember(tenantId, payload) {
 }
 
 export async function updateCrewMember(tenantId, memberId, changes) {
-  const res = await fetch(`${API_BASE}/crew/${encodeURIComponent(memberId)}`, {
+  const res = await apiFetch(`/crew/${encodeURIComponent(memberId)}`, {
+    tenantId,
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tenant_id: tenantId, ...changes }),
+    body: JSON.stringify(changes),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -52,7 +54,8 @@ export async function updateCrewMember(tenantId, memberId, changes) {
 }
 
 export async function deleteCrewMember(tenantId, memberId) {
-  const res = await fetch(`${API_BASE}/crew/${encodeURIComponent(memberId)}?tenant_id=${encodeURIComponent(tenantId)}`, {
+  const res = await apiFetch(`/crew/${encodeURIComponent(memberId)}`, {
+    tenantId,
     method: "DELETE",
   })
   if (!res.ok) {
@@ -66,6 +69,7 @@ export async function deleteCrewMember(tenantId, memberId) {
 export function subscribeCrewEvents(tenantId, onCrewEvent, onStatusChange, onConnected) {
   let eventSource = null
   let retryTimer = null
+  let closed = false
 
   function connectSSE() {
     if (eventSource) {
@@ -73,7 +77,7 @@ export function subscribeCrewEvents(tenantId, onCrewEvent, onStatusChange, onCon
       eventSource = null
     }
 
-    const es = new EventSource(`${API_BASE}/shopfloor/stream?tenant_id=${encodeURIComponent(tenantId)}`)
+    const es = openStream()
     eventSource = es
 
     es.addEventListener("connected", () => {
@@ -100,7 +104,10 @@ export function subscribeCrewEvents(tenantId, onCrewEvent, onStatusChange, onCon
       // The browser retries lost connections itself, but gives up after an HTTP error
       if (es.readyState === EventSource.CLOSED) {
         clearTimeout(retryTimer)
-        retryTimer = setTimeout(connectSSE, 3000)
+        retryTimer = setTimeout(async () => {
+          await renewSession().catch(() => {}) // maybe only the session has run out
+          if (!closed) connectSSE()
+        }, 3000)
       }
     }
   }
@@ -109,6 +116,7 @@ export function subscribeCrewEvents(tenantId, onCrewEvent, onStatusChange, onCon
 
   return {
     close: () => {
+      closed = true
       clearTimeout(retryTimer)
       if (eventSource) {
         eventSource.close()

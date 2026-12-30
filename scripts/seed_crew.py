@@ -1,10 +1,10 @@
 """
 Seed the 24 mockup crew members into schwarzwald-metallwaren via crew-api.
 
-Uses the REST endpoint (crew-api -> RabbitMQ -> crew-command-service -> tenant DB).
-Run:
+Uses the REST endpoint (crew-api -> RabbitMQ -> crew-command-service -> tenant DB). It runs inside crew-api,
+behind the login that Traefik checks, and names the customer the way Traefik does:
 
-    python scripts/seed_crew.py
+    docker compose exec -T crew-api python - < scripts/seed_crew.py
 
 Idempotent-ish: re-running creates duplicates with new member_ids.
 """
@@ -14,7 +14,7 @@ import json
 import urllib.error
 import urllib.request
 
-CREW_API_URL = "http://localhost:8888/api/v1/crew"
+CREW_API_URL = "http://localhost:8080/api/v1/crew"
 TENANT_ID = "schwarzwald-metallwaren"
 
 MEMBERS = [
@@ -51,7 +51,7 @@ def post(path: str, payload: dict) -> tuple[int, dict | None]:
     req = urllib.request.Request(
         path,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "X-Uretos-Tenant": TENANT_ID},
         method="POST",
     )
     try:
@@ -72,7 +72,6 @@ def main() -> None:
     failed = 0
     for name, role_id, clearance, zone, skills, focus, progress in MEMBERS:
         payload = {
-            "tenant_id": TENANT_ID,
             "name": name,
             "role_id": role_id,
             "clearance_level": clearance,

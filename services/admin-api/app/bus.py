@@ -1,5 +1,5 @@
 """
-Commands and queries over RabbitMQ, the same as in auth-api.
+Commands and queries over RabbitMQ.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class Rejected(Exception):
         self.reason = reason
 
 
-def _send(kind: str, messagetype: str, tenant_id: str, data: dict, prepare):
+def _send(kind: str, messagetype: str, tenant_id: str, data: dict, prepare, timeout: float = TIMEOUT_SECONDS):
     """prepare(channel, replies, correlation_id) starts listening and returns the message properties."""
     correlation_id, replies = str(uuid.uuid4()), []
     try:
@@ -45,7 +45,7 @@ def _send(kind: str, messagetype: str, tenant_id: str, data: dict, prepare):
             properties = prepare(channel, replies, correlation_id)
             envelope = build_envelope(kind, SOURCE, data, tenant_id, messagetype, correlation_id)
             channel.basic_publish(EXCHANGE, kind, json.dumps(envelope).encode("utf-8"), properties)
-            deadline = time.monotonic() + TIMEOUT_SECONDS
+            deadline = time.monotonic() + timeout
             while not replies and (remaining := deadline - time.monotonic()) > 0:
                 connection.process_data_events(time_limit=remaining)
         finally:
@@ -60,8 +60,9 @@ def _send(kind: str, messagetype: str, tenant_id: str, data: dict, prepare):
     return replies[0]
 
 
-def command(kind: str, tenant_id: str, data: dict, success_type: str, failure_type: str) -> dict:
-    """Sends a command and returns the data of its success event."""
+def command(kind: str, tenant_id: str, data: dict, success_type: str, failure_type: str, *,
+            failure_code: str = "internal_error", timeout: float = TIMEOUT_SECONDS) -> dict:
+    """Sends a command and returns the data of its success event. failure_code: for services that send only a reason."""
     def prepare(channel, replies, correlation_id):
         def on_event(_ch, _method, _properties, body):
             event = json.loads(body)
@@ -74,10 +75,10 @@ def command(kind: str, tenant_id: str, data: dict, success_type: str, failure_ty
         channel.basic_consume(queue=queue, on_message_callback=on_event, auto_ack=True)
         return pika.BasicProperties(content_type="application/json")
 
-    event = _send(kind, "command", tenant_id, data, prepare)
+    event = _send(kind, "command", tenant_id, data, prepare, timeout)
     if event["type"] == success_type:
         return event["data"]
-    code = event["data"].get("error_code", "internal_error")
+    code = event["data"].get("error_code", failure_code)
     if code in ("internal_error", "tenant_db_unreachable", "system_db_unreachable"):
         raise Unavailable
     raise Rejected(code, event["data"].get("reason", "Refused."))

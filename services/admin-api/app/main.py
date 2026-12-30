@@ -1,7 +1,8 @@
 """
 admin-api
 
-What only a super_admin may do: licences, activation keys, workplaces and the users of every customer.
+What only a super_admin may do: customers, connector boxes, licences, activation keys, workplaces and the users
+of every customer.
 No database access, everything goes over RabbitMQ. Traefik lets a request through only after auth-api
 has confirmed the login, and hands on who it is in the X-Uretos-* headers.
 
@@ -17,6 +18,7 @@ from argon2 import PasswordHasher
 from flask import Flask, jsonify, request
 
 from activation_key import ALPHABET, generate_key, hash_key, normalize_key
+import operations
 from bus import Rejected, Unavailable, command, query
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -28,7 +30,8 @@ TENANT = f"{BASE}/tenants/<tenant_id>"
 
 # error_code -> HTTP status (everything else: 409)
 ERROR_STATUS = {
-    "invalid_licence": 400, "invalid_user": 400,
+    "invalid_licence": 400, "invalid_user": 400, "invalid_request": 400,
+    "tenant_not_created": 400, "box_not_created": 400,
     "tenant_not_found": 404, "licence_not_found": 404, "workplace_not_found": 404, "user_not_found": 404,
 }
 
@@ -66,8 +69,8 @@ def _on_unavailable(_e):
 def _body(allowed: tuple) -> dict:
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or set(data) - set(allowed):
-        raise Rejected("invalid_user" if "/users" in request.path else "invalid_licence",
-                       f"A JSON object with these fields is expected: {', '.join(allowed)}")
+        code = "invalid_user" if "/users" in request.path else "invalid_licence" if "/licence" in request.path else "invalid_request"
+        raise Rejected(code, f"A JSON object with these fields is expected: {', '.join(allowed)}")
     return data
 
 
@@ -89,6 +92,36 @@ def _start_password() -> str:
 @app.route(f"{BASE}/healthz", methods=["GET"])
 def healthz():
     return jsonify({"status": "ok", "service": "admin-api"})
+
+
+# --- customers and connector boxes -------------------------------------------------------------------
+
+def _texts(*fields: str) -> dict:
+    data = _body(fields)
+    for field in fields:
+        if not isinstance(data.get(field), str) or not data[field].strip():
+            raise Rejected("invalid_request", f"'{field}' is required.")
+    return {field: data[field].strip() for field in fields}
+
+
+@app.route(f"{BASE}/tenants", methods=["GET"])
+def list_tenants():
+    return jsonify({"tenants": operations.list_tenants()})
+
+
+@app.route(f"{BASE}/tenants", methods=["POST"])
+def create_tenant():
+    return jsonify({"tenant": operations.create_tenant(**_texts("tenant_id"))}), 201
+
+
+@app.route(f"{BASE}/connector-boxes", methods=["GET"])
+def list_boxes():
+    return jsonify({"connector_boxes": operations.list_boxes()})
+
+
+@app.route(f"{BASE}/connector-boxes", methods=["POST"])
+def create_box():
+    return jsonify({"connector_box": operations.create_box(**_texts("tenant_id", "hardware_id", "mac_address"))}), 201
 
 
 # --- licences ---------------------------------------------------------------------------------------

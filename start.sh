@@ -64,6 +64,8 @@ SHOPFLOOR=(docker compose --project-directory . -f "$SHOPFLOOR_FILE")
 
 TENANT_ID="schwarzwald-metallwaren"
 GATEWAY_URL="http://localhost:8080"
+# Kunden und Boxen anlegen darf im Netz nur der super_admin; hier auf dem Server geht es ohne Anmeldung
+OPERATOR=(docker compose exec -T admin-api python operator_cli.py)
 
 echo "============================================================"
 echo "  uretOS Shopfloor - 100% Automated Clean Startup"
@@ -143,17 +145,17 @@ fi
 until curl -s "${GATEWAY_URL}/healthz" >/dev/null 2>&1; do
     sleep 2
 done
+# ... und admin-api über RabbitMQ Antworten bekommt
+for ATTEMPT in $(seq 1 60); do
+    "${OPERATOR[@]}" boxes >/dev/null 2>&1 </dev/null && break
+    [ "$ATTEMPT" -lt 60 ] || { echo " -> [FEHLER] uretOS antwortet nicht (docker compose logs admin-api)"; exit 1; }
+    sleep 2
+done
 
-RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${GATEWAY_URL}/v1/tenants" \
-     -H "Content-Type: application/json" \
-     -d "{\"tenant_id\": \"${TENANT_ID}\"}")
-HTTP_BODY=$(echo "$RESPONSE" | head -n 1)
-HTTP_CODE=$(echo "$RESPONSE" | tail -n 1)
-
-if [ "$HTTP_CODE" -eq 200 ] || [ "$HTTP_CODE" -eq 201 ] || [ "$HTTP_CODE" -eq 202 ]; then
-    echo " -> Tenant erfolgreich provisioniert (HTTP ${HTTP_CODE})."
+if RESPONSE=$("${OPERATOR[@]}" create-tenant "$TENANT_ID" 2>&1 </dev/null); then
+    echo " -> Tenant erfolgreich provisioniert."
 else
-    echo " -> [FEHLER] Provisionierung fehlgeschlagen (HTTP ${HTTP_CODE}): $HTTP_BODY"
+    echo " -> [FEHLER] Provisionierung fehlgeschlagen: $RESPONSE"
     exit 1
 fi
 
@@ -168,12 +170,10 @@ while read -r BOX _CONTAINER <&3; do
     MAC_ADDRESS="AA:BB:CC:DD:EE:$(echo "$BOX" | tr -dc '0-9' | fold -w2 | head -n1)"
     [ -z "$MAC_ADDRESS" ] && MAC_ADDRESS="AA:BB:CC:DD:EE:01"
 
-    # Warten bis das Gateway die Box-Registrierung annehmen kann
-    until curl -s -o /dev/null -w "%{http_code}" -X POST "${GATEWAY_URL}/v1/connector-boxes" \
-         -H "Content-Type: application/json" \
-         -d "{\"hardware_id\": \"${BOX}\", \"mac_address\": \"${MAC_ADDRESS}\", \"tenant_id\": \"${TENANT_ID}\"}" | grep -E "200|201|400" >/dev/null; do
-        sleep 2
-    done
+    if ! RESPONSE=$("${OPERATOR[@]}" create-box "$TENANT_ID" "$BOX" "$MAC_ADDRESS" 2>&1 </dev/null); then
+        echo " -> [FEHLER] Box ${BOX} konnte nicht angelegt werden: $RESPONSE"
+        exit 1
+    fi
 done 3<<< "$BOX_LIST"
 
 # Pairing direkt nacheinander, damit sich die Boxen beim Start gegenseitig als gepairt sehen
@@ -187,19 +187,13 @@ done 3<<< "$BOX_LIST"
 echo "[6/6] Starte virtuellen Shopfloor (${SHOPFLOOR_FILE})..."
 "${SHOPFLOOR[@]}" up --build -d
 
-# Warten, bis die Maschinenzuweisung im Gateway stabil ist (Anzahl in Folge unverändert, max. 180s).
+# Warten, bis die Maschinenzuweisung stabil ist (Anzahl in Folge unverändert, max. 180s).
 # Stimmt die Anzahl mit dem Szenario überein, genügen 4 stabile Messungen; sonst (z. B. Szenario "overflow")
 # wird nach 10 stabilen Messungen aufgegeben.
-echo " -> Warte auf stabile Maschinenzuweisung im Gateway (erwartet: ${EXPECTED} Maschinen)..."
+echo " -> Warte auf stabile Maschinenzuweisung (erwartet: ${EXPECTED} Maschinen)..."
 machine_count() {
-    python3 - "$GATEWAY_URL" "$TENANT_ID" <<'PYEOF'
-import json, sys, urllib.request
-try:
-    with urllib.request.urlopen(f"{sys.argv[1]}/v1/machines?tenant_id={sys.argv[2]}", timeout=10) as r:
-        print(len(json.load(r)))
-except Exception:
-    print(-1)
-PYEOF
+    "${OPERATOR[@]}" machines "$TENANT_ID" 2>/dev/null </dev/null |
+        python3 -c 'import json, sys; print(len(json.load(sys.stdin)))' 2>/dev/null || echo -1
 }
 LAST_COUNT=-1; STABLE=0
 for _ in $(seq 1 60); do
@@ -217,9 +211,9 @@ if [ -f "./verify_autoscan_db.sh" ]; then
 fi
 
 # ------------------------------------------------------------------
-# Abschlussreport: Quelle der Wahrheit ist das Gateway (Boxen + zugewiesene Maschinen)
+# Abschlussreport: Boxen und zugewiesene Maschinen, abgefragt bei uretOS
 # ------------------------------------------------------------------
-GATEWAY_URL="$GATEWAY_URL" TENANT_ID="$TENANT_ID" POLLERS="$POLLERS" TOPOLOGY="$TOPOLOGY" \
+TENANT_ID="$TENANT_ID" POLLERS="$POLLERS" TOPOLOGY="$TOPOLOGY" \
     EXPECTED="$EXPECTED" SCENARIO="$SCENARIO" VERIFY_FAILED="$VERIFY_FAILED" \
     python3 scripts/shopfloor_report.py
 

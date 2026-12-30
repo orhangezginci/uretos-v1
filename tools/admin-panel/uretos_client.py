@@ -10,7 +10,6 @@ from urllib.parse import quote
 import requests
 
 URETOS_URL = os.environ.get("URETOS_URL", "http://localhost:8888").rstrip("/")
-GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://localhost:8080").rstrip("/")
 TIMEOUT_SECONDS = 30
 PROVISIONING_TIMEOUT_SECONDS = 120  # a new customer gets an own database
 
@@ -51,27 +50,27 @@ class UretosClient:
     def logout(self):
         _send(self._session, "POST", f"{URETOS_URL}/api/v1/auth/logout")
 
-    def _admin(self, method, path, body=None):
+    def _admin(self, method, path, body=None, timeout=TIMEOUT_SECONDS):
         url = f"{URETOS_URL}/api/v1/admin{path}"
         try:
-            return _send(self._session, method, url, body)
+            return _send(self._session, method, url, body, timeout)
         except NotLoggedIn:  # the session JWT is valid for 15 minutes only
             _send(self._session, "POST", f"{URETOS_URL}/api/v1/auth/refresh")
-            return _send(self._session, method, url, body)
+            return _send(self._session, method, url, body, timeout)
 
-    # --- customers and connector boxes, still without a login at the gateway ---
+    # --- customers and connector boxes ---
     def tenants(self):
-        return _send(requests, "GET", f"{GATEWAY_URL}/v1/tenants")
+        return self._admin("GET", "/tenants")["tenants"]
 
     def create_tenant(self, tenant_id):
-        return _send(requests, "POST", f"{GATEWAY_URL}/v1/tenants", {"tenant_id": tenant_id}, PROVISIONING_TIMEOUT_SECONDS)
+        self._admin("POST", "/tenants", {"tenant_id": tenant_id}, PROVISIONING_TIMEOUT_SECONDS)
 
     def boxes(self):
-        return _send(requests, "GET", f"{GATEWAY_URL}/v1/connector-boxes")
+        return self._admin("GET", "/connector-boxes")["connector_boxes"]
 
     def create_box(self, tenant_id, hardware_id, mac_address):
-        return _send(requests, "POST", f"{GATEWAY_URL}/v1/connector-boxes",
-                     {"tenant_id": tenant_id, "hardware_id": hardware_id, "mac_address": mac_address})
+        self._admin("POST", "/connector-boxes",
+                    {"tenant_id": tenant_id, "hardware_id": hardware_id, "mac_address": mac_address})
 
     # --- licences ---
     def licences(self):

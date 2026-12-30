@@ -2,7 +2,7 @@
 
 uretOS connects the machines on a shopfloor, records what they do, and shows it live. A connector box in the factory finds machines over OPC UA by itself, registers them and sends their values. uretOS stores the history per customer and serves it to browser cockpits, together with the crew that works on the machines.
 
-> **Project status: in development, not ready for production.** There is no user login yet, and all passwords in this repository are development defaults. Read [Security](#security) before you run uretOS anywhere other than your own computer.
+> **Project status: in development, not ready for production.** Users have to log in, but connector boxes identify themselves only by their ID, and all passwords in this repository are development defaults. Read [Security](#security) before you run uretOS anywhere other than your own computer.
 
 ## Contents
 
@@ -66,10 +66,12 @@ flowchart TB
     services --> system
     services --> tenant
     bff <--> bus
-    bff -->|boxes, machines| gateway
     crew <--> bus
-    traefik --> bff
-    traefik --> crew
+    auth["auth-api, admin-api<br/>login and administration"]
+    auth <--> bus
+    traefik -->|asks for every request| auth
+    traefik -->|only when logged in| bff
+    traefik -->|only when logged in| crew
     browser["Browser cockpits"] --> traefik
 ```
 
@@ -77,9 +79,9 @@ flowchart TB
 
 1. **uretOS does not know the simulator.** It only sees OPC UA servers. Everything simulated is in `tools/`, `shopfloor.yaml` and `scenarios/`, and uretOS runs without it.
 2. **Commands and queries are separate.** Services that change data and services that read data are different programs, for example `crew-command-service` and `crew-query-service`.
-3. **Services talk through RabbitMQ.** Messages are CloudEvents, described in [`contracts/cloudevent-v1.0.json`](contracts/cloudevent-v1.0.json). There is one exception: `shopfloor-bff-api` reads boxes and machines from `gateway-api` over HTTP.
+3. **Services talk through RabbitMQ.** Messages are CloudEvents, described in [`contracts/cloudevent-v1.0.json`](contracts/cloudevent-v1.0.json).
 4. **No shared code library.** Each service has its own copy of the few helpers it needs, so it can be changed and released alone.
-5. **Customers are separated by database.** The customer of a machine comes from its connector box, never from the message content.
+5. **Customers are separated by database.** The customer of a machine comes from its connector box, and the customer of a browser request from the login; neither can be chosen in the request.
 
 ### Message flow
 
@@ -108,11 +110,11 @@ sequenceDiagram
 
 | Service | Task |
 |---|---|
-| `gateway-api` | Entry point for connector boxes and administration |
+| `gateway-api` | Entry point for connector boxes |
 | `shopfloor-bff-api` | Overview, history and live stream for the cockpits |
 | `crew-api` | Entry point for everything about the crew |
 | `auth-api` | PC activation, login and session JWT |
-| `admin-api` | Licences, activation keys and users, only for the operator of uretOS |
+| `admin-api` | Customers, connector boxes, licences, activation keys and users, only for the operator of uretOS |
 | `tenant-provisioning-service` | Creates the containers of a new customer |
 | `tenant-command-service`, `tenant-query-service` | Customer registry |
 | `connector-box-command-service`, `connector-box-query-service` | Registration and pairing of boxes |
@@ -149,16 +151,16 @@ The fastest way to see something. It creates a demo customer, two connector boxe
 ./start.sh
 ```
 
-The script ends with a report of all boxes and machines. The machines are then available here:
+The script ends with a report of all boxes and machines. This lists the machines again:
 
 ```bash
-curl "http://localhost:8888/api/v1/shopfloor?tenant_id=schwarzwald-metallwaren"
+docker compose exec admin-api python operator_cli.py machines schwarzwald-metallwaren
 ```
 
 A new demo has no crew. This adds 24 example members; run it only once, a second run adds them again:
 
 ```bash
-python3 scripts/seed_crew.py
+docker compose exec -T crew-api python - < scripts/seed_crew.py
 ```
 
 To see everything in 3D, start the cockpit from its own repository:
@@ -185,7 +187,7 @@ uretOS then waits for customers and connector boxes. Continue with [Connect a re
 
 | Address | What it is |
 |---|---|
-| <http://localhost:8080> | `gateway-api`, for connector boxes and administration |
+| <http://localhost:8080> | `gateway-api`, only for connector boxes |
 | <http://localhost:8888/api/v1/...> | `shopfloor-bff-api`, `crew-api`, `auth-api` and `admin-api` through Traefik, for browsers |
 | <http://localhost:8090/dashboard/> | Traefik dashboard |
 | <http://localhost:15672> | RabbitMQ management, user `uretos`, password in `docker-compose.yml` |
@@ -193,22 +195,18 @@ uretOS then waits for customers and connector boxes. Continue with [Connect a re
 
 ## Connect a real shopfloor
 
-You can do steps 1 and 2 with the commands below, or create the customer and the box in the [admin panel](#admin-panel).
+Create the customer and the box in the [admin panel](#admin-panel), or with the commands in steps 1 and 2. The commands run on the uretOS server and need no login, because whoever may use Docker there controls uretOS anyway.
 
 **1. Create the customer.** The ID uses lower-case letters, digits and hyphens. This starts a database container and takes a few seconds.
 
 ```bash
-curl -X POST http://localhost:8080/v1/tenants \
-  -H "Content-Type: application/json" \
-  -d '{"tenant_id": "my-company"}'
+docker compose exec admin-api python operator_cli.py create-tenant my-company
 ```
 
 **2. Register the box.** You choose the hardware ID; it must be unique.
 
 ```bash
-curl -X POST http://localhost:8080/v1/connector-boxes \
-  -H "Content-Type: application/json" \
-  -d '{"tenant_id": "my-company", "hardware_id": "box-hall-1", "mac_address": "00:11:22:33:44:55"}'
+docker compose exec admin-api python operator_cli.py create-box my-company box-hall-1 00:11:22:33:44:55
 ```
 
 **3. Start the box** on a Linux computer in the same network as the machines. It needs this repository, OPC UA access to the machines and HTTP access to the gateway.
@@ -225,7 +223,7 @@ Docker Desktop on macOS and Windows does not pass mDNS on, so a box there finds 
 **4. Check the result.** After about a minute the machines are listed:
 
 ```bash
-curl "http://localhost:8080/v1/machines?tenant_id=my-company"
+docker compose exec admin-api python operator_cli.py machines my-company
 ```
 
 ### Admin panel
@@ -246,7 +244,7 @@ pip install -r tools/admin-panel/requirements.txt
 streamlit run tools/admin-panel/app.py
 ```
 
-Open <http://localhost:8501> and log in with this account. `URETOS_URL` (default `http://localhost:8888`) and `GATEWAY_URL` (default `http://localhost:8080`) select another uretOS server.
+Open <http://localhost:8501> and log in with this account. `URETOS_URL` (default `http://localhost:8888`) selects another uretOS server.
 
 A new customer needs a licence. It has one activation key and a maximum number of PCs. The key and the start passwords of new users are shown only once, because uretOS stores nothing but their hashes.
 
@@ -324,49 +322,52 @@ python3 tools/sim-ctrl/server.py   # http://127.0.0.1:8099
 
 ## APIs
 
-None of the APIs has a login yet.
+| API | Who may use it |
+|---|---|
+| `gateway-api` | Connector boxes, identified only by their hardware ID |
+| `shopfloor-bff-api`, `crew-api` | Logged-in users of a customer; they get only the data of this customer |
+| `auth-api` | Everybody, it is the login |
+| `admin-api` | Logged-in `super_admin` |
+
+Traefik asks `auth-api` about every request and hands the customer on in the header `X-Uretos-Tenant`. A header of this name sent by a browser is overwritten. Without a valid session JWT the answer is 401 with the `error_code` `token_expired`; `POST /api/v1/auth/refresh` renews the token as long as the login lasts.
 
 ### gateway-api (port 8080)
 
 | Method and path | Purpose |
 |---|---|
-| `POST /v1/tenants`, `GET /v1/tenants` | Create and list customers |
-| `POST /v1/connector-boxes`, `GET /v1/connector-boxes` | Register and list boxes |
+| `POST /v1/connector-boxes/handshake`, `/pair` | Start of a box |
+| `POST /v1/connector-boxes/autoscan`, `/discovered` | Report found machines |
+| `POST /v1/connector-boxes/status` | Heartbeat of a box |
 | `GET /v1/connector-boxes/{hardware_id}/machines` | Machines of a box |
-| `GET /v1/machines?tenant_id=` | Machines of a customer |
+| `POST /v1/telemetry` | Measurements |
+| `PATCH /v1/machines/{machine_id}/status` | Status change |
 | `GET /healthz` | Health check |
-
-Used by the connector boxes themselves: `POST /v1/connector-boxes/handshake`, `/pair`, `/autoscan`, `/discovered` and `/status`, `GET /v1/connector-boxes/status` and `/active-scan`, `POST /v1/telemetry`, `PATCH /v1/machines/{machine_id}/status`.
 
 ### shopfloor-bff-api (port 8888)
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/v1/shopfloor?tenant_id=` | Boxes and machines with their latest values |
-| `GET /api/v1/shopfloor/stream?tenant_id=` | Live updates as Server-Sent Events |
-| `GET /api/v1/shopfloor/machines/{id}/telemetry?tenant_id=&limit=` | Latest measurements |
-| `GET /api/v1/shopfloor/machines/{id}/status?tenant_id=&limit=&hours=` | Status changes; with `hours` (1 to 168) also periods including gaps |
+| `GET /api/v1/shopfloor` | Boxes and machines with their latest values |
+| `GET /api/v1/shopfloor/stream` | Live updates as Server-Sent Events; ends with the session JWT, the browser then renews it and connects again |
+| `GET /api/v1/shopfloor/machines/{id}/telemetry?limit=` | Latest measurements |
+| `GET /api/v1/shopfloor/machines/{id}/status?limit=&hours=` | Status changes; with `hours` (1 to 168) also periods including gaps |
 | `GET /api/v1/shopfloor/lov?lov_type=crew_role&lang=de` | Value list in one language |
 
-Watch the live stream in a terminal:
-
-```bash
-curl -N "http://localhost:8888/api/v1/shopfloor/stream?tenant_id=schwarzwald-metallwaren"
-```
+A browser module can send `X-Expected-Tenant` with the customer it shows. If somebody of another customer has logged in since, the answer is 409 `other_customer` instead of the wrong data.
 
 ### crew-api (port 8888)
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/v1/crew?tenant_id=` | Members with their machines |
+| `GET /api/v1/crew` | Members with their machines |
 | `POST /api/v1/crew` | Create a member |
 | `PATCH /api/v1/crew/{member_id}` | Change a member |
-| `DELETE /api/v1/crew/{member_id}?tenant_id=` | Delete a member |
+| `DELETE /api/v1/crew/{member_id}` | Delete a member |
 | `PUT /api/v1/crew/{member_id}/machines/{machine_id}` | Assign to a machine |
-| `DELETE /api/v1/crew/{member_id}/machines/{machine_id}?tenant_id=` | Remove from a machine |
+| `DELETE /api/v1/crew/{member_id}/machines/{machine_id}` | Remove from a machine |
 | `PUT /api/v1/crew/machines/{machine_id}/requirement` | Set the level a machine requires |
 
-`POST`, `PATCH` and `PUT` take a JSON body with `tenant_id`. Levels go from 1 to 4. A member is `available`, at a `station` or in `training`; members in training cannot be assigned to machines that require level 3 or higher.
+`POST`, `PATCH` and `PUT` take a JSON body, assigning to a machine needs none. Levels go from 1 to 4. A member is `available`, at a `station` or in `training`; members in training cannot be assigned to machines that require level 3 or higher.
 
 ### auth-api (port 8888)
 
@@ -390,6 +391,8 @@ Traefik lets only a logged-in `super_admin` through.
 
 | Method and path | Purpose |
 |---|---|
+| `GET`, `POST /api/v1/admin/tenants` | List or create customers: `tenant_id` |
+| `GET`, `POST /api/v1/admin/connector-boxes` | List or create boxes: `tenant_id`, `hardware_id`, `mac_address` |
 | `GET /api/v1/admin/licences` | All licences with their activated PCs |
 | `POST /api/v1/admin/tenants/{id}/licence` | Create a licence: `max_workplaces`; returns the activation key once |
 | `PATCH /api/v1/admin/tenants/{id}/licence` | Change `max_workplaces` or `status` (`active`, `blocked`) |
@@ -398,6 +401,8 @@ Traefik lets only a logged-in `super_admin` through.
 | `GET`, `POST /api/v1/admin/tenants/{id}/users` | List or create users; returns the start password once |
 | `PATCH`, `DELETE /api/v1/admin/tenants/{id}/users/{user_id}` | Change, block or delete a user |
 | `POST /api/v1/admin/tenants/{id}/users/{user_id}/password` | New start password |
+
+For scripts on the server, `docker compose exec admin-api python operator_cli.py` offers `create-tenant`, `create-box`, `boxes` and `machines` without a login.
 
 ## Data storage
 
@@ -466,7 +471,8 @@ scripts/test_status_table.sh
 scripts/test_users.sh
 scripts/test_licences.sh
 scripts/test_login.sh
-scripts/test_admin.sh   # needs .venv with the requirements of the admin panel
+scripts/test_admin.sh    # needs .venv with the requirements of the admin panel
+scripts/test_access.sh   # who gets the data of which customer; needs .venv as well
 ```
 
 `scripts/test_crew_api_e2e.py`, `test_machine_registration_e2e.py` and `test_tenant_provisioning_e2e.py` write test data into the running system. Use them only on a development system.
@@ -501,13 +507,13 @@ The database containers of customers are not part of the Compose file and keep r
 | Machine is offline | The box log shows whether the OPC UA connection fails. |
 | Machine shows "no status" | It has none of the status values listed under [What a machine needs](#what-a-machine-needs). |
 | "Bitte melden Sie sich zuerst in uretOS an." | Log in at the shell in the same browser. The address needs the same host name as uretOS and must be listed in `AUTH_ALLOWED_ORIGINS`. |
-| Cockpit is empty | Open `http://localhost:8888/api/v1/shopfloor?tenant_id=<id>`. If this answers, check the settings of the cockpit. |
+| Cockpit is empty | `python3 tools/diagnose_cockpit.py <customer>` checks every step from the gateway to Traefik. |
 
 ## Security
 
 uretOS in its current state belongs on a development computer or in a closed test network.
 
-- **The login does not protect everything yet.** Only `admin-api` requires it on the server; cockpit and crew module ask for the login, but the APIs behind them do not. Anyone who can reach ports 8080 or 8888 can still read and change the shopfloor and crew data of every customer, and create customers and boxes.
+- **Connector boxes have no secret.** Browsers need a login, but the gateway (port 8080) recognises a box only by its hardware ID. Whoever can reach this port and knows an ID can read the machines of this box and send false values. Keep port 8080 inside the factory network.
 - **HTTPS.** The login cookies are sent without encryption until uretOS runs behind HTTPS. Then set `AUTH_COOKIE_SECURE=true` and `AUTH_ALLOWED_ORIGINS` to the addresses of the browser modules.
 - **Weak box pairing.** The hardware ID is enough to pair a box. The pairing token is created but not checked.
 - **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
@@ -516,7 +522,7 @@ uretOS in its current state belongs on a development computer or in a closed tes
 - **Docker access.** `tenant-provisioning-service` creates containers through a Docker proxy. Whoever controls that proxy controls the host.
 - **No encryption.** HTTP, RabbitMQ and OPC UA connections are unencrypted.
 
-Before real use, at least login, own secrets, TLS and closed ports are needed.
+Before real use, at least a key for every box, own secrets, TLS and closed ports are needed.
 
 ## Known limits
 
@@ -524,7 +530,6 @@ Before real use, at least login, own secrets, TLS and closed ports are needed.
 - Machines that do not announce themselves by mDNS are not found.
 - The connector box was tested with simulated OPC UA servers, not yet with a real machine.
 - History is not compressed or summarised, and there is no automatic backup.
-- The crew module is fixed to the demo customer and `localhost`.
 - Operating messages and the user interfaces are partly in German.
 
 ## Repository layout

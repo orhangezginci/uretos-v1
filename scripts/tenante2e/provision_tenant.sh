@@ -9,7 +9,6 @@ if [ -z "$1" ]; then
 fi
 
 TENANT_ID="$1"
-GATEWAY_URL="http://localhost:8080"
 PREFIX="tenant-${TENANT_ID}"
 
 echo "============================================================"
@@ -32,18 +31,8 @@ fi
 echo " -> Cleanup abgeschlossen."
 
 # 2. Tenant Provisionierung anstoßen
-echo "[2/2] Trigeere Tenant-Provisionierung am Gateway..."
-RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${GATEWAY_URL}/v1/tenants" \
-     -H "Content-Type: application/json" \
-     -d "{\"tenant_id\": \"${TENANT_ID}\"}")
-
-HTTP_BODY=$(echo "$RESPONSE" | head -n 1)
-HTTP_CODE=$(echo "$RESPONSE" | tail -n 1)
-
-echo " -> HTTP Status: ${HTTP_CODE}"
-echo " -> Antwort:     ${HTTP_BODY}"
-
-if [ "$HTTP_CODE" -eq 200 ] || [ "$HTTP_CODE" -eq 201 ] || [ "$HTTP_CODE" -eq 202 ]; then
+echo "[2/2] Provisioniere Tenant..."
+if docker exec uretos-admin-api python operator_cli.py create-tenant "$TENANT_ID"; then
     echo -e "\n[SUCCESS] Tenant '${TENANT_ID}' erfolgreich provisioniert!"
 else
     echo -e "\n[FAIL] Provisionierung fehlgeschlagen."

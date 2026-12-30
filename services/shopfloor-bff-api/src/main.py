@@ -3,7 +3,7 @@ shopfloor-bff-api
 
 Backend-for-Frontend (BFF) für das uretOS Shopfloor 3D Cockpit & Stream.
 Liefert per REST und SSE Stammdaten, Status-Updates und Live-Telemetrie
-der Connector-Boxen und zugewiesenen Maschinen.
+der Connector-Boxen und zugewiesenen Maschinen. Die Anmeldung prüft Traefik, der Kunde steht in X-Uretos-Tenant.
 """
 from __future__ import annotations
 
@@ -11,19 +11,14 @@ import asyncio
 import json
 import logging
 import os
-import re
 import threading
 import time
 import uuid
-import urllib.error
-import urllib.parse
-import urllib.request
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import pika
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
 from cloudevents import build_envelope
@@ -35,17 +30,16 @@ RABBITMQ_URL = os.environ.get("RABBITMQ_URL", "amqp://uretos:uretos_dev_pass@rab
 EXCHANGE = "uretos.events"
 STATUS_EVENT = "uretos.machine.event.status_changed"
 TELEMETRY_EVENT = "uretos.machine.event.telemetry"
+BOX_STATUS_EVENT = "uretos.connectorbox.event.status_reported"
 CREW_EVENT_PREFIX = "uretos.crew.event."
 TELEMETRY_QUERY = "uretos.timescale.query.telemetry"
 STATUS_QUERY = "uretos.timescale.query.history"
 
-GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway-api:8080").rstrip("/")
 MAX_MACHINES_PER_BOX = int(os.environ.get("MAX_MACHINES_PER_BOX", "5"))
 BOX_ONLINE_SECONDS = int(os.environ.get("BOX_ONLINE_SECONDS", "150"))
 # So lange ohne Telemetrie gilt eine Maschine als offline. Gesendet wird etwa alle 6 s, mit Lücken bis gut 30 s.
 MACHINE_OFFLINE_SECONDS = float(os.environ.get("MACHINE_OFFLINE_SECONDS", "90"))
 
-TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,62}$")
 MACHINE_STATUSES = ("ok", "warning", "error")
 
 
@@ -94,6 +88,23 @@ class TelemetryCache:
             return dict(entry) if entry else None
 
 
+class BoxStatusCache:
+    """Letzter gemeldeter Status je Box, für Boxen, die einen Heartbeat senden."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._data: dict[str, tuple[str, float]] = {}
+
+    def set(self, hardware_id: str, status: str) -> None:
+        with self._lock:
+            self._data[hardware_id] = (status, time.monotonic())
+
+    def snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            now = time.monotonic()
+            return {hw: {"status": status, "age_seconds": now - at} for hw, (status, at) in self._data.items()}
+
+
 class EventFeed:
     """Seit wann die BFF ohne Unterbrechung Events empfängt (None = keine Verbindung zu RabbitMQ)."""
 
@@ -103,6 +114,7 @@ class EventFeed:
 
 status_cache = StatusCache()
 telemetry_cache = TelemetryCache()
+box_status_cache = BoxStatusCache()
 event_feed = EventFeed()
 
 # Thread-safe Liste für aktive SSE-Client-Warteschlangen
@@ -177,6 +189,12 @@ def handle_crew_event(envelope: dict, routing_key: str) -> None:
     broadcast_event("crew_event", {**data, "tenant_id": tenant_id, "event": event})
 
 
+def handle_box_status_event(envelope: dict) -> None:
+    data = envelope.get("data") or {}
+    if data.get("hardware_id") and data.get("status"):
+        box_status_cache.set(data["hardware_id"], data["status"])
+
+
 def _consume_events(stop: threading.Event) -> None:
     while not stop.is_set():
         try:
@@ -185,9 +203,10 @@ def _consume_events(stop: threading.Event) -> None:
             channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
             queue = channel.queue_declare(queue="", exclusive=True).method.queue
 
-            # Höre auf Maschinen-Events und Crew-Events
+            # Höre auf Maschinen-Events, Crew-Events und den Status der Boxen
             channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key="uretos.machine.event.#")
             channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key="uretos.crew.event.#")
+            channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key=BOX_STATUS_EVENT)
             # Statuswechsel während der Unterbrechung sind verloren: dann gilt der Status aus der Telemetrie
             status_cache.clear()
             event_feed.connected_since = datetime.now(timezone.utc)
@@ -207,6 +226,8 @@ def _consume_events(stop: threading.Event) -> None:
                         handle_telemetry_event(envelope)
                     elif routing_key.startswith(CREW_EVENT_PREFIX):
                         handle_crew_event(envelope, routing_key)
+                    elif routing_key == BOX_STATUS_EVENT:
+                        handle_box_status_event(envelope)
                 except Exception:
                     log.exception("Fehler beim Verarbeiten des Events in der BFF")
             connection.close()
@@ -319,34 +340,8 @@ def query_status_rpc(tenant_id: str, machine_id: str, limit: int = 100, hours: i
 
 
 # -----------------------------------------------------------------------------
-# Gateway Service Helper
+# Übersicht
 # -----------------------------------------------------------------------------
-
-class GatewayError(Exception):
-    def __init__(self, status: int, detail: str):
-        super().__init__(detail)
-        self.status = status
-        self.detail = detail
-
-
-def _gw_get(path: str, timeout: int = 10):
-    req = urllib.request.Request(GATEWAY_URL + path, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read() or b"null")
-    except urllib.error.HTTPError as e:
-        raise GatewayError(e.code, f"gateway {path.split('?')[0]}: HTTP {e.code}")
-    except Exception as exc:
-        raise GatewayError(502, f"gateway {path.split('?')[0]}: {exc}")
-
-
-def _gw_get_optional(path: str):
-    try:
-        return _gw_get(path)
-    except GatewayError as exc:
-        log.warning("Optionale Gateway-Daten nicht verfügbar: %s", exc.detail)
-        return None
-
 
 def _as_dict(value) -> dict:
     if isinstance(value, dict):
@@ -388,7 +383,7 @@ def _resolve_box_online(box: dict, st: dict, assigned_machines: list[dict]) -> t
         online = age < BOX_ONLINE_SECONDS
         return online, st.get("status") if online else None, round(age)
 
-    # Fallback, wenn /v1/connector-boxes/status kein age_seconds liefert
+    # Boxen ohne Heartbeat
     has_live_data = any(m.get("telemetry") is not None for m in assigned_machines)
     if box.get("status") == "paired" and (len(assigned_machines) > 0 or has_live_data):
         return True, st.get("status") or "active", None
@@ -508,13 +503,13 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="uretOS Shopfloor BFF API", version="1.2.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+def customer(request: Request) -> str:
+    """Der angemeldete Kunde. Ihn setzt Traefik nach der Prüfung bei auth-api, nie die Anfrage selbst."""
+    tenant_id = request.headers.get("X-Uretos-Tenant")
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="Bitte anmelden")
+    return tenant_id
 
 
 @app.get("/healthz")
@@ -523,19 +518,23 @@ def healthz():
 
 
 @app.get("/api/v1/shopfloor")
-async def shopfloor_overview(tenant_id: str):
-    if not TENANT_RE.match(tenant_id):
-        raise HTTPException(status_code=400, detail="Ungültige tenant_id")
+async def shopfloor_overview(tenant_id: str = Depends(customer)):
     try:
-        boxes, machines, box_status = await asyncio.gather(
-            asyncio.to_thread(_gw_get, "/v1/connector-boxes"),
-            asyncio.to_thread(_gw_get, f"/v1/machines?tenant_id={urllib.parse.quote(tenant_id)}"),
-            asyncio.to_thread(_gw_get_optional, "/v1/connector-boxes/status"),
+        boxes, machines = await asyncio.gather(
+            asyncio.to_thread(query_rpc, "uretos.connectorbox.query.list", {}),
+            asyncio.to_thread(query_rpc, "uretos.machine.query.list", {"tenant_id": tenant_id}, tenant_id),
         )
-    except GatewayError as exc:
-        log.warning("Overview für '%s' fehlgeschlagen: %s", tenant_id, exc.detail)
-        raise HTTPException(status_code=404 if exc.status == 404 else 502, detail=exc.detail)
-    return build_overview(tenant_id, boxes, machines, box_status, status_cache, telemetry_cache, event_feed)
+    except Exception:
+        log.exception("Overview für '%s' fehlgeschlagen", tenant_id)
+        raise HTTPException(status_code=502, detail="Boxen und Maschinen nicht abrufbar")
+    if boxes is None or machines is None:
+        raise HTTPException(status_code=504, detail="Keine Antwort auf die Abfrage der Boxen und Maschinen")
+    if machines.get("error_code"):
+        log.warning("Overview für '%s' fehlgeschlagen: %s", tenant_id, machines.get("error"))
+        unknown = machines["error_code"] == "tenant_not_found"
+        raise HTTPException(status_code=404 if unknown else 502, detail="Maschinen nicht abrufbar")
+    return build_overview(tenant_id, boxes["connector_boxes"], machines["machines"], box_status_cache.snapshot(),
+                          status_cache, telemetry_cache, event_feed)
 
 
 def compute_field_distribution(history: list[dict], field: str) -> dict:
@@ -552,10 +551,8 @@ def compute_field_distribution(history: list[dict], field: str) -> dict:
 
 
 @app.get("/api/v1/shopfloor/machines/{machine_id}/telemetry")
-async def shopfloor_machine_telemetry(machine_id: str, tenant_id: str, limit: int = 50):
+async def shopfloor_machine_telemetry(machine_id: str, limit: int = 50, tenant_id: str = Depends(customer)):
     """Liefert die Telemetrie-Historie einer Maschine aus der TimescaleDB."""
-    if not TENANT_RE.match(tenant_id):
-        raise HTTPException(status_code=400, detail="Ungültige tenant_id")
     try:
         result = await asyncio.to_thread(query_telemetry_rpc, tenant_id, machine_id, limit)
     except Exception as exc:
@@ -569,15 +566,13 @@ async def shopfloor_machine_telemetry(machine_id: str, tenant_id: str, limit: in
 
 @app.get("/api/v1/shopfloor/machines/{machine_id}/status")
 async def shopfloor_machine_status(
-    machine_id: str, tenant_id: str, limit: int = 100, hours: int | None = Query(None, ge=1, le=168)
+    machine_id: str, limit: int = 100, hours: int | None = Query(None, ge=1, le=168), tenant_id: str = Depends(customer)
 ):
     """
     Liefert die Status-Historie einer Maschine aus der TimescaleDB. Mit `hours` zusätzlich `periods`: lückenlose
     Zeiträume (from, to, status, error_code, machinery_item_state, machinery_operation_mode) bis jetzt;
     status 'no_data' = keine Telemetrie.
     """
-    if not TENANT_RE.match(tenant_id):
-        raise HTTPException(status_code=400, detail="Ungültige tenant_id")
     try:
         result = await asyncio.to_thread(query_status_rpc, tenant_id, machine_id, limit, hours)
     except Exception as exc:
@@ -586,8 +581,8 @@ async def shopfloor_machine_status(
     return result
 
 
-def query_lov_rpc(lov_type: str, language_code: str, timeout: float = 10) -> dict | None:
-    """Fragt eine Werteliste vom lov-query-service via Direct-Reply-To RPC ab. None = Timeout."""
+def query_rpc(query_type: str, data: dict, tenant_id: str = "system", timeout: float = 10) -> dict | None:
+    """Fragt einen Query-Service via Direct-Reply-To RPC ab. Liefert die Daten der Antwort, None = Timeout."""
     correlation_id = str(uuid.uuid4())
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
     try:
@@ -601,10 +596,10 @@ def query_lov_rpc(lov_type: str, language_code: str, timeout: float = 10) -> dic
 
         channel.basic_consume(queue="amq.rabbitmq.reply-to", on_message_callback=on_response, auto_ack=True)
         envelope = build_envelope(
-            event_type="uretos.lov.query.list",
+            event_type=query_type,
             source="uretos/services/shopfloor-bff-api",
-            data={"lov_type": lov_type, "language_code": language_code},
-            tenant_id="system",
+            data=data,
+            tenant_id=tenant_id,
             messagetype="query",
             correlation_id=correlation_id,
         )
@@ -622,22 +617,21 @@ def query_lov_rpc(lov_type: str, language_code: str, timeout: float = 10) -> dic
         deadline = time.monotonic() + timeout
         while not replies and (remaining := deadline - time.monotonic()) > 0:
             connection.process_data_events(time_limit=remaining)
-        return replies[0] if replies else None
+        return replies[0]["data"] if replies else None
     finally:
         connection.close()
 
 
-@app.get("/api/v1/shopfloor/lov")
+@app.get("/api/v1/shopfloor/lov", dependencies=[Depends(customer)])
 async def shopfloor_lov(lov_type: str, lang: str = "en"):
     """Liefert eine Werteliste (z. B. crew_role) in einer Sprache."""
     try:
-        reply = await asyncio.to_thread(query_lov_rpc, lov_type, lang)
+        data = await asyncio.to_thread(query_rpc, "uretos.lov.query.list", {"lov_type": lov_type, "language_code": lang})
     except Exception:
         log.exception("LOV-Abfrage '%s' fehlgeschlagen", lov_type)
         raise HTTPException(status_code=502, detail="Werteliste nicht abrufbar")
-    if reply is None:
+    if data is None:
         raise HTTPException(status_code=504, detail="Keine Antwort vom lov-query-service")
-    data = reply["data"]
     if data.get("error_code"):
         status = 400 if data["error_code"] == "invalid_query" else 500
         raise HTTPException(status_code=status, detail=data.get("error"))
@@ -645,10 +639,12 @@ async def shopfloor_lov(lov_type: str, lang: str = "en"):
 
 
 @app.get("/api/v1/shopfloor/stream")
-async def shopfloor_stream(request: Request, tenant_id: str):
-    """Server-Sent Events (SSE) Stream für Live-Status und Telemetrie im 3D-Cockpit."""
-    if not TENANT_RE.match(tenant_id):
-        raise HTTPException(status_code=400, detail="Ungültige tenant_id")
+async def shopfloor_stream(request: Request, tenant_id: str = Depends(customer)):
+    """
+    Server-Sent Events (SSE) Stream für Live-Status und Telemetrie im 3D-Cockpit. Endet mit dem Token der Anmeldung:
+    Der Browser verbindet sich dann neu und wird neu geprüft, sonst sähe ein Abgemeldeter weiter zu.
+    """
+    ends_at = time.monotonic() + float(request.headers.get("X-Uretos-Expires", 0)) - time.time()
 
     q = asyncio.Queue(maxsize=100)
     client = (tenant_id, q)
@@ -659,11 +655,11 @@ async def shopfloor_stream(request: Request, tenant_id: str):
         try:
             # Initialer Handshake für SSE-Verbindung
             yield {"event": "connected", "data": json.dumps({"status": "connected", "tenant_id": tenant_id})}
-            while True:
+            while (remaining := ends_at - time.monotonic()) > 0:
                 if await request.is_disconnected():
                     break
                 try:
-                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    msg = await asyncio.wait_for(q.get(), timeout=min(15.0, remaining))
                     yield {"event": "message", "data": msg}
                 except asyncio.TimeoutError:
                     # Ping alle 15s als Keep-Alive

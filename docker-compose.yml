@@ -232,6 +232,7 @@ services:
       - "traefik.enable=true"
       - "traefik.http.routers.crew-api.rule=PathPrefix(`/api/v1/crew`)"
       - "traefik.http.routers.crew-api.entrypoints=web"
+      - "traefik.http.routers.crew-api.middlewares=browser-modules,customer-login"
       - "traefik.http.services.crew-api.loadbalancer.server.port=8080"
       - "traefik.docker.network=uretos-tenant-net"
     networks:
@@ -274,6 +275,16 @@ services:
       - "traefik.http.routers.auth-api.rule=PathPrefix(`/api/v1/auth`)"
       - "traefik.http.routers.auth-api.entrypoints=web"
       - "traefik.http.services.auth-api.loadbalancer.server.port=8080"
+      # For the services that browser modules call: "browser-modules,customer-login", in this order. The first answers
+      # the CORS preflight, which carries no login. The second asks auth-api and hands on whose data it is.
+      - "traefik.http.middlewares.browser-modules.headers.accesscontrolalloworiginlist=${AUTH_ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost:3002}"
+      - "traefik.http.middlewares.browser-modules.headers.accesscontrolallowcredentials=true"
+      - "traefik.http.middlewares.browser-modules.headers.accesscontrolallowmethods=GET,POST,PUT,PATCH,DELETE"
+      - "traefik.http.middlewares.browser-modules.headers.accesscontrolallowheaders=Content-Type,Accept,X-Expected-Tenant"
+      - "traefik.http.middlewares.browser-modules.headers.accesscontrolmaxage=600"
+      - "traefik.http.middlewares.browser-modules.headers.addvaryheader=true"
+      - "traefik.http.middlewares.customer-login.forwardauth.address=http://uretos-auth-api:8080/api/v1/auth/check?only=customers"
+      - "traefik.http.middlewares.customer-login.forwardauth.authResponseHeaders=X-Uretos-Tenant,X-Uretos-User,X-Uretos-Role,X-Uretos-Expires"
       - "traefik.docker.network=uretos-tenant-net"
     networks:
       - default
@@ -420,18 +431,11 @@ services:
     container_name: uretos-shopfloor-bff-api
     environment:
       - RABBITMQ_URL=amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/
-      - GATEWAY_URL=http://gateway-api:8080
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.shopfloor-bff.rule=PathPrefix(`/api/v1/shopfloor`)"
-      - "traefik.http.routers.shopfloor-bff-health.rule=Path(`/healthz-bff`)"
       - "traefik.http.routers.shopfloor-bff.entrypoints=web"
-      - "traefik.http.routers.shopfloor-bff.middlewares=shopfloor-cors@docker"
-      - "traefik.http.middlewares.shopfloor-cors.headers.accesscontrolalloworiginlist=*"
-      - "traefik.http.middlewares.shopfloor-cors.headers.accesscontrolallowmethods=GET,POST,OPTIONS,PUT,DELETE"
-      - "traefik.http.middlewares.shopfloor-cors.headers.accesscontrolallowheaders=*"
-      - "traefik.http.middlewares.shopfloor-cors.headers.accesscontrolmaxage=100"
-      - "traefik.http.middlewares.shopfloor-cors.headers.addvaryheader=true"
+      - "traefik.http.routers.shopfloor-bff.middlewares=browser-modules,customer-login"
       - "traefik.http.services.shopfloor-bff.loadbalancer.server.port=8080"
       - "traefik.docker.network=uretos-tenant-net"
     networks:

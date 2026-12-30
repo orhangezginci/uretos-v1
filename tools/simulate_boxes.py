@@ -72,7 +72,25 @@ OLD_POLLERS = ["uretos-connector-box-01", "uretos-connector-box-02", "uretos-con
 
 
 # --------------------------------------------------------------------------- Helfer
+def operator(*command: str, timeout: int):
+    """Kunden und Boxen verwaltet nur noch admin-api. Auf dem Server geht das ohne Anmeldung über operator_cli.py."""
+    done = subprocess.run(["docker", "exec", "uretos-admin-api", "python", "operator_cli.py", *command],
+                          capture_output=True, text=True, timeout=max(timeout, 120))
+    if done.returncode:
+        reason = done.stderr.strip()[-300:]
+        return (404 if "not found" in reason else 400), {"error": reason}
+    return 200, json.loads(done.stdout)
+
+
 def http(gateway: str, method: str, path: str, body: dict | None = None, timeout: int = 70):
+    if (method, path) == ("POST", "/v1/tenants"):
+        return operator("create-tenant", body["tenant_id"], timeout=timeout)
+    if (method, path) == ("POST", "/v1/connector-boxes"):
+        return operator("create-box", body["tenant_id"], body["hardware_id"], body["mac_address"], timeout=timeout)
+    if (method, path) == ("GET", "/v1/connector-boxes"):
+        return operator("boxes", timeout=timeout)
+    if path.startswith("/v1/machines?tenant_id="):
+        return operator("machines", urllib.parse.unquote(path.split("=", 1)[1]), timeout=timeout)
     req = urllib.request.Request(
         gateway + path, method=method, headers={"Content-Type": "application/json"},
         data=json.dumps(body).encode() if body is not None else None,
@@ -85,6 +103,15 @@ def http(gateway: str, method: str, path: str, body: dict | None = None, timeout
             return e.code, json.loads(e.read() or b"null")
         except ValueError:
             return e.code, None
+
+
+def cockpit_overview(tenant: str):
+    """Übersicht des Cockpits, im Container abgefragt: Von außen verlangt Traefik eine Anmeldung."""
+    code = ("import sys, urllib.request as u; print(u.urlopen(u.Request('http://localhost:8080/api/v1/shopfloor', "
+            "headers={'X-Uretos-Tenant': sys.argv[1]}), timeout=20).read().decode())")
+    done = subprocess.run(["docker", "exec", "uretos-shopfloor-bff-api", "python", "-c", code, tenant],
+                          capture_output=True, text=True, timeout=40)
+    return (200, json.loads(done.stdout)) if done.returncode == 0 else (0, None)
 
 
 def load_expected_yaml(path: Path) -> list[dict]:
@@ -536,7 +563,7 @@ def diagnose_tenant_db(tenant: str, api_error: str) -> list[str]:
     elif "password authentication failed" in api_error and direct_ok:
         out.extend(registry_credential_check(tenant, real_ips[0] if real_ips else None, api_error))
         out.append("→ Gegenprobe: docker restart uretos-machine-query-service uretos-machine-command-service, "
-                   "danach curl 'http://localhost:8080/v1/machines?tenant_id=" + tenant + "'")
+                   "danach docker exec uretos-admin-api python operator_cli.py machines " + tenant)
     return out
 
 
@@ -824,8 +851,8 @@ def build_report(ctx: dict) -> tuple[str, bool]:
     checks.extend(ctx.get("probes", []))
     bff = ctx.get("bff")
     if bff is not None and bff["data"] is None:
-        checks.append((False, f"Cockpit-API (BFF) erreichbar – HTTP {bff['code']}: Route /api/v1/shopfloor in Traefik, "
-                              f"GATEWAY_URL am BFF und --bff-url prüfen (oder --bff-url off)"))
+        checks.append((False, f"Cockpit-API (BFF) erreichbar – HTTP {bff['code']}: läuft uretos-shopfloor-bff-api? "
+                              f"(oder --bff-url off)"))
     elif bff is not None:
         ov_boxes = {b.get("hardware_id"): b for b in bff["data"].get("boxes", [])}
         wrong = [b for b in sim_ids if sorted(e.get("name") or "" for e in assign.get(b, []))
@@ -841,7 +868,7 @@ def build_report(ctx: dict) -> tuple[str, bool]:
         checks.append((not no_status, "Alle Maschinen haben im Cockpit einen Status (ok/warning/error)" +
                        (f" – UNBEKANNT: {', '.join(map(str, no_status))} (lief das BFF schon während des Laufs? Meldet die Box den Status?)" if no_status else "")))
         checks.append((not offline, "Alle Boxen erscheinen im Cockpit als online" +
-                       (f" – OFFLINE: {', '.join(offline)} (GET /v1/connector-boxes/status im Gateway vorhanden?)" if offline else "")))
+                       (f" – OFFLINE: {', '.join(offline)} (POST /v1/connector-boxes/status im Gateway vorhanden?)" if offline else "")))
     checks.append((ctx["stable"], "Stabil nach Folgezyklus (keine Änderung, keine Doppelregistrierung)"))
     lines += ["## Prüfungen", ""] + [f"- {'✅' if ok else '❌'} {txt}" for ok, txt in checks] + [""]
 
@@ -1160,7 +1187,7 @@ def main() -> int:
     bff = None
     if a.bff_url != "off":
         try:
-            bcode, bdata = http(a.bff_url, "GET", f"/api/v1/shopfloor?tenant_id={urllib.parse.quote(tenant)}", timeout=20)
+            bcode, bdata = cockpit_overview(tenant)
         except Exception as exc:
             bcode, bdata = 0, str(exc)
         bff = {"code": bcode, "data": bdata if bcode == 200 and isinstance(bdata, dict) else None}

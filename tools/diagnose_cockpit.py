@@ -25,8 +25,8 @@ import urllib.request
 INTERNAL_FETCH = """
 import json, sys, urllib.request, urllib.error
 try:
-    r = urllib.request.urlopen(sys.argv[1], timeout=15)
-    print(json.dumps({"code": r.status, "body": r.read().decode()[:3000]}))
+    r = urllib.request.urlopen(urllib.request.Request(sys.argv[1], headers={"X-Uretos-Tenant": sys.argv[2]}), timeout=15)
+    print(json.dumps({"code": r.status, "body": r.read().decode()}))
 except urllib.error.HTTPError as e:
     print(json.dumps({"code": e.code, "body": e.read().decode()[:600]}))
 except Exception as e:
@@ -75,25 +75,13 @@ class Diagnose:
         if code != 200:
             return "fail", [f"GET /healthz → HTTP {code} {body[:100]}"], \
                 "gateway-api läuft nicht oder Port 8080 ist nicht veröffentlicht: docker logs uretos-gateway-api --tail 30"
-        code, body, _ = self.get(f"{a.gateway}/v1/connector-boxes")
-        j = jload(body)
-        lines.append(f"/v1/connector-boxes → HTTP {code}" + (f", {len(j)} Box(en)" if isinstance(j, list) else ""))
-        code, body, _ = self.get(f"{a.gateway}/v1/machines?tenant_id={urllib.parse.quote(a.tenant)}", timeout=70)
-        j = jload(body)
-        if code != 200:
-            lines.append(f"/v1/machines?tenant_id={a.tenant} → HTTP {code}: {body[:260]}")
-            hint = "Die Machine-Query liefert einen Fehler, das BFF kann daher keine Maschinen zeigen. "
-            if "password authentication failed" in body:
-                hint += "Veraltete Tenant-Zugangsdaten im Service: docker restart uretos-machine-query-service uretos-machine-command-service"
-            elif code == 404:
-                hint += "Tenant unbekannt: python simulate_boxes.py hat ihn evtl. noch nicht provisioniert."
-            return "fail", lines, hint
-        lines.append(f"/v1/machines → HTTP 200, {len(j) if isinstance(j, list) else '?'} Maschine(n)")
-        code, body, _ = self.get(f"{a.gateway}/v1/connector-boxes/status")
-        if code == 404:
-            lines.append("/v1/connector-boxes/status → HTTP 404")
-            return "warn", lines, "Gateway ohne den neuen Status-Endpoint, das Cockpit zeigt alle Boxen offline: docker compose up -d --build gateway-api"
-        lines.append(f"/v1/connector-boxes/status → HTTP {code}")
+        for command, title in ((["boxes", a.tenant], "Box(en)"), (["machines", a.tenant], "Maschine(n)")):
+            rc, out, err = self.sh(["docker", "exec", a.admin_container, "python", "operator_cli.py", *command], timeout=70)
+            if rc != 0:
+                return "fail", lines + [f"operator_cli.py {command[0]} → {err.strip()[-260:]}"], \
+                    "Der Query-Service antwortet nicht oder kennt den Tenant nicht. Bei veralteten Zugangsdaten: " \
+                    "docker restart uretos-machine-query-service uretos-machine-command-service"
+            lines.append(f"{len(jload(out) or [])} {title}")
         return "ok", lines, ""
 
     # ---------------------------------------------------------------- 2
@@ -121,14 +109,14 @@ class Diagnose:
         base = f"http://127.0.0.1:{a.bff_port}"
 
         def fetch(path):
-            rc, out, err = self.sh(["docker", "exec", a.bff_container, "python", "-c", INTERNAL_FETCH, base + path])
+            rc, out, err = self.sh(["docker", "exec", a.bff_container, "python", "-c", INTERNAL_FETCH, base + path, a.tenant])
             return (jload(out.strip().splitlines()[-1]) if rc == 0 and out.strip() else None), (err or out).strip()[:160]
 
         health, e = fetch("/healthz")
         if not health or health["code"] != 200:
             return "fail", [f"{base}/healthz → {health['code'] if health else 'kein Ergebnis'} {e or (health or {}).get('body', '')}"], \
                 f"Das BFF antwortet auf Port {a.bff_port} nicht (Uvicorn-Port im Dockerfile prüfen, --bff-port)."
-        ov, e = fetch(f"/api/v1/shopfloor?tenant_id={urllib.parse.quote(a.tenant)}")
+        ov, e = fetch("/api/v1/shopfloor")
         if not ov:
             return "fail", ["/api/v1/shopfloor → kein Ergebnis " + e], "python im BFF-Container nicht ausführbar?"
         if ov["code"] == 404:
@@ -136,8 +124,7 @@ class Diagnose:
                 "Im Container läuft noch die ALTE BFF-Version ohne den neuen Endpoint: docker compose up -d --build shopfloor-bff-api"
         if ov["code"] != 200:
             return "fail", [f"/api/v1/shopfloor → HTTP {ov['code']}: {ov['body'][:200]}"], \
-                "Das BFF erreicht das Gateway nicht oder dieses antwortet mit einem Fehler: Service shopfloor-bff-api braucht " \
-                "GATEWAY_URL=http://gateway-api:8080 (und Gateway-Fehler siehe Station 1)."
+                "Das BFF bekommt von den Query-Services keine Antwort: RabbitMQ und Station 1 prüfen."
         data = jload(ov["body"]) or {}
         return "ok", [f"/healthz ok, /api/v1/shopfloor → {data.get('box_count', '?')} Box(en), {data.get('machine_count', '?')} Maschine(n)"], ""
 
@@ -201,21 +188,21 @@ class Diagnose:
     # ---------------------------------------------------------------- 7
     def via_traefik(self):
         a = self.a
-        code, body, headers = self.get(f"{a.traefik_web}/api/v1/shopfloor?tenant_id={urllib.parse.quote(a.tenant)}", timeout=20,
-                                       headers={"Origin": "http://localhost:5500"})
-        if code == 200:
-            data = jload(body) or {}
+        code, body, headers = self.get(f"{a.traefik_web}/api/v1/shopfloor", timeout=20, headers={"Origin": a.origin})
+        if code == 401 and (jload(body) or {}).get("error_code") == "token_expired":
             cors = headers.get("access-control-allow-origin")
-            lines = [f"HTTP 200, {data.get('box_count', '?')} Box(en), {data.get('machine_count', '?')} Maschine(n)", f"CORS Access-Control-Allow-Origin: {cors or '(fehlt)'}"]
-            return ("ok" if cors else "warn"), lines, "" if cors else "CORS-Header fehlt: der Browser blockiert die Antwort (BFF-Middleware prüfen)."
+            return ("ok" if cors == a.origin else "warn"), ["HTTP 401: Ohne Anmeldung gibt es richtigerweise keine Daten",
+                f"CORS für {a.origin}: {cors or '(fehlt)'}"], "" if cors == a.origin else "Adresse des Cockpits in AUTH_ALLOWED_ORIGINS eintragen."
+        if code == 200:
+            return "fail", ["HTTP 200 ohne Anmeldung"], "Am Router fehlt die Middleware customer-login (docker-compose.yml)."
         hints = {0: f"Traefik antwortet auf {a.traefik_web} nicht (Port 8888 → Traefik :80, docker ps).",
-                 404: "Kein Router passt auf den Pfad (Label/Regel, Station 6).",
+                 404: "Kein Router passt auf den Pfad, oder auth-api läuft nicht (Station 6).",
                  502: "Traefik erreicht das BFF nicht (Netzwerk, Station 4/5).", 503: "Kein Server hinter dem Service (Station 4/6).",
                  504: "Zeitüberschreitung: das BFF wartet auf das Gateway oder einen langsamen Query-Service."}
         return "fail", [f"HTTP {code} {body[:160]}"], hints.get(code, "Unerwarteter Status vom BFF.")
 
     def run(self) -> int:
-        stations = [("1 Gateway", self.gateway), ("2 BFF-Container", self.container), ("3 BFF intern", self.internal),
+        stations = [("1 Gateway und Abfragen", self.gateway), ("2 BFF-Container", self.container), ("3 BFF intern", self.internal),
                     ("4 Traefik-Netzwerk", self.networks), ("5 Traefik → BFF", self.traefik_to_bff),
                     ("6 Traefik-Router", self.traefik_router), ("7 Über Traefik (wie der Browser)", self.via_traefik)]
         icons = {"ok": "✅", "warn": "⚠️ ", "fail": "❌", "skip": "➖"}
@@ -244,6 +231,8 @@ def main() -> int:
     ap.add_argument("--gateway", default="http://localhost:8080")
     ap.add_argument("--traefik-web", default="http://localhost:8888")
     ap.add_argument("--traefik-api", default="http://localhost:8090")
+    ap.add_argument("--origin", default="http://localhost:3000", help="Adresse des Cockpits im Browser")
+    ap.add_argument("--admin-container", default="uretos-admin-api")
     ap.add_argument("--bff-container", default="uretos-shopfloor-bff-api")
     ap.add_argument("--traefik-container", default="uretos-traefik")
     ap.add_argument("--bff-port", type=int, default=8080)
