@@ -72,6 +72,12 @@ class UretosClient:
         self._admin("POST", "/connector-boxes",
                     {"tenant_id": tenant_id, "hardware_id": hardware_id, "mac_address": mac_address})
 
+    def allow_pairing(self, box_id, mac_address):
+        self._admin("POST", f"/connector-boxes/{quote(box_id)}/pairing", {"mac_address": mac_address})
+
+    def update_box(self, box_id, **changes):
+        self._admin("PATCH", f"/connector-boxes/{quote(box_id)}", changes)
+
     # --- licences ---
     def licences(self):
         return self._admin("GET", "/licences")["licences"]

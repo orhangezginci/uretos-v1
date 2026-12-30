@@ -393,6 +393,8 @@ Traefik lets only a logged-in `super_admin` through.
 |---|---|
 | `GET`, `POST /api/v1/admin/tenants` | List or create customers: `tenant_id` |
 | `GET`, `POST /api/v1/admin/connector-boxes` | List or create boxes: `tenant_id`, `hardware_id`, `mac_address` |
+| `PATCH /api/v1/admin/connector-boxes/{box_id}` | Block or unblock a box: `blocked` |
+| `POST /api/v1/admin/connector-boxes/{box_id}/pairing` | Let a replaced box pair again: `mac_address` |
 | `GET /api/v1/admin/licences` | All licences with their activated PCs |
 | `POST /api/v1/admin/tenants/{id}/licence` | Create a licence: `max_workplaces`; returns the activation key once |
 | `PATCH /api/v1/admin/tenants/{id}/licence` | Change `max_workplaces` or `status` (`active`, `blocked`) |
@@ -436,7 +438,6 @@ Services are configured with environment variables. These are the ones you are m
 | `MACHINE_OFFLINE_SECONDS` | `shopfloor-bff-api` | 90 | Without data for this long, a machine is offline |
 | `NO_DATA_SECONDS` | `timescale-query-service` | 90 | From this length, a pause in the data is a gap in the history |
 | `RABBITMQ_URL`, `SYSTEM_DB_URL` | most services | development values | Access to broker and system database |
-| `CONNECTOR_BOX_JWT_SECRET` | `connector-box-command-service` | development value | Signs the token a box gets when it is paired |
 
 ## Development
 
@@ -472,6 +473,7 @@ scripts/test_users.sh
 scripts/test_licences.sh
 scripts/test_login.sh
 scripts/test_admin.sh    # needs .venv with the requirements of the admin panel
+scripts/test_boxes.sh
 scripts/test_access.sh   # who gets the data of which customer; needs .venv as well
 ```
 
@@ -513,9 +515,9 @@ The database containers of customers are not part of the Compose file and keep r
 
 uretOS in its current state belongs on a development computer or in a closed test network.
 
-- **Connector boxes have no secret.** Browsers need a login, but the gateway (port 8080) recognises a box only by its hardware ID. Whoever can reach this port and knows an ID can read the machines of this box and send false values. Keep port 8080 inside the factory network.
+- **Connector boxes have no secret.** Browsers need a login, but the gateway (port 8080) recognises a box only by its hardware ID. For measurements and status it even takes the customer from the message. Whoever can reach this port can send false values for any customer, and with a hardware ID also read the machines of this box. Keys for the boxes are being built; the services already store them, but the gateway does not ask for them yet, so blocking a box has no effect so far. Keep port 8080 inside the factory network.
 - **HTTPS.** The login cookies are sent without encryption until uretOS runs behind HTTPS. Then set `AUTH_COOKIE_SECURE=true` and `AUTH_ALLOWED_ORIGINS` to the addresses of the browser modules.
-- **Weak box pairing.** The hardware ID is enough to pair a box. The pairing token is created but not checked.
+- **Weak box pairing.** The hardware ID is enough to pair a box. The MAC address is checked only together with a key.
 - **Stored passwords.** The generated database and broker passwords of the customers are stored unencrypted in the system database.
 - **Development passwords.** Broker, databases and the token secret use values that are public in this repository.
 - **Open administration.** The Traefik dashboard has no password. RabbitMQ and the system database are reachable from the network.

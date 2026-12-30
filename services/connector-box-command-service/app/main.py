@@ -1,17 +1,18 @@
 """
 connector-box-command-service
 
-Consumes:
-  uretos.connectorbox.command.create (messagetype=command, tenantid="system")
-    -> Publishes uretos.connectorbox.event.created / .creation_failed
+Consumes commands (tenantid="system") and publishes the result as an event with the same correlationid:
 
-  uretos.connectorbox.command.pair (messagetype=command, tenantid="system")
-    -> Simulated device boot: box presents only its hardware_id, service
-       verifies the registry match and transitions pending_pairing -> paired.
-    -> Publishes uretos.connectorbox.event.paired / .pairing_failed
+  uretos.connectorbox.command.create         -> .event.created        / .event.creation_failed
+  uretos.connectorbox.command.pair           -> .event.paired         / .event.pairing_failed
+      Sent by the gateway when a box starts for the first time. The box brings its hardware_id, its MAC addresses
+      and the key it made for itself; the gateway passes on only the hash of the key.
+  uretos.connectorbox.command.reset_pairing  -> .event.pairing_reset  / .event.reset_pairing_failed
+      A replaced box may pair again.
+  uretos.connectorbox.command.update         -> .event.updated        / .event.update_failed
+      Block or unblock a box.
 
-Only the super_admin level / the (simulated) device itself is expected to
-send these commands.
+Only a super_admin (through admin-api) or a box (through the gateway) may cause these commands.
 """
 from __future__ import annotations
 
@@ -22,7 +23,8 @@ import os
 import pika
 
 from cloudevents import build_envelope, loads
-from db import ConnectorBoxError, ensure_schema, insert_connector_box, pair_connector_box
+from db import (ConnectorBoxError, ensure_schema, insert_connector_box, pair_connector_box, reset_pairing,
+                set_blocked)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("connector-box-command-service")
@@ -31,124 +33,49 @@ RABBITMQ_URL = os.environ.get("RABBITMQ_URL", "amqp://uretos:uretos_dev_pass@rab
 EXCHANGE = "uretos.events"
 SOURCE = "uretos/services/connector-box-command-service"
 
-CREATE_QUEUE = "connector-box-command-service.connectorbox.command.create"
-CREATE_ROUTING_KEY = "uretos.connectorbox.command.create"
-CREATE_REQUIRED_FIELDS = ("tenant_id", "hardware_id", "mac_address")
-
-PAIR_QUEUE = "connector-box-command-service.connectorbox.command.pair"
-PAIR_ROUTING_KEY = "uretos.connectorbox.command.pair"
-PAIR_REQUIRED_FIELDS = ("hardware_id",)
-
-
-def _publish_response(channel, response) -> None:
-    channel.basic_publish(
-        exchange=EXCHANGE,
-        routing_key=response["type"],
-        body=json.dumps(response).encode("utf-8"),
-        properties=pika.BasicProperties(content_type="application/json"),
-    )
+# command -> (action, required fields, optional fields, success event, failure event)
+COMMANDS = {
+    "create": (insert_connector_box, ("tenant_id", "hardware_id", "mac_address"), (), "created", "creation_failed"),
+    "pair": (pair_connector_box, ("hardware_id",), ("key_hash", "mac_addresses"), "paired", "pairing_failed"),
+    "reset_pairing": (reset_pairing, ("box_id", "mac_address"), (), "pairing_reset", "reset_pairing_failed"),
+    "update": (set_blocked, ("box_id", "blocked"), (), "updated", "update_failed"),
+}
 
 
-def handle_create(channel: pika.channel.Channel, method, properties, body: bytes) -> None:
+def execute(name: str, data: dict) -> tuple[str, dict, str]:
+    """-> (event, data, tenant)"""
+    action, required, optional, success, failure = COMMANDS[name]
     try:
-        envelope = loads(body)
-    except Exception:
-        log.exception("Rejecting malformed message - not valid CloudEvent envelope")
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-        return
+        missing = [f for f in required if data.get(f) in (None, "")]
+        if missing:
+            raise ConnectorBoxError(f"Missing required fields: {missing}")
+        box = action(**{f: data[f] for f in (*required, *optional) if f in data})
+    except ConnectorBoxError as exc:
+        log.error("%s refused: %s", name, exc)
+        return failure, {"reason": str(exc), **({"error_code": exc.code} if exc.code else {})}, "system"
+    log.info("%s: box '%s' of tenant '%s'", success, box["hardware_id"], box["tenant_id"])
+    return success, box, box["tenant_id"]
 
-    correlation_id = envelope["correlationid"]
-    data = envelope["data"]
-    missing = [f for f in CREATE_REQUIRED_FIELDS if not data.get(f)]
 
-    if missing:
-        log.error("Rejecting create command - missing required fields: %s", missing)
-        response = build_envelope(
-            event_type="uretos.connectorbox.event.creation_failed",
-            source=SOURCE,
-            data={"reason": f"Missing required fields: {missing}"},
-            tenant_id="system",
-            messagetype="event",
-            correlation_id=correlation_id,
-        )
-    else:
+def handler(name: str):
+    def handle(channel, method, _properties, body: bytes) -> None:
         try:
-            box_info = insert_connector_box(
-                tenant_id=data["tenant_id"],
-                hardware_id=data["hardware_id"],
-                mac_address=data["mac_address"],
-            )
-            log.info("Connector box '%s' created for tenant '%s'", box_info["box_id"], data["tenant_id"])
-            response = build_envelope(
-                event_type="uretos.connectorbox.event.created",
-                source=SOURCE,
-                data=box_info,
-                tenant_id=data["tenant_id"],
-                messagetype="event",
-                correlation_id=correlation_id,
-            )
-        except ConnectorBoxError as exc:
-            log.error("Connector box creation failed: %s", exc)
-            response = build_envelope(
-                event_type="uretos.connectorbox.event.creation_failed",
-                source=SOURCE,
-                data={"reason": str(exc)},
-                tenant_id="system",
-                messagetype="event",
-                correlation_id=correlation_id,
-            )
-
-    _publish_response(channel, response)
-    channel.basic_ack(delivery_tag=method.delivery_tag)
-
-
-def handle_pair(channel: pika.channel.Channel, method, properties, body: bytes) -> None:
-    try:
-        envelope = loads(body)
-    except Exception:
-        log.exception("Rejecting malformed message - not valid CloudEvent envelope")
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-        return
-
-    correlation_id = envelope["correlationid"]
-    data = envelope["data"]
-    missing = [f for f in PAIR_REQUIRED_FIELDS if not data.get(f)]
-
-    if missing:
-        log.error("Rejecting pair command - missing required fields: %s", missing)
+            envelope = loads(body)
+        except Exception:
+            log.exception("Rejecting malformed message - not valid CloudEvent envelope")
+            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            return
+        event, data, tenant_id = execute(name, envelope["data"])
         response = build_envelope(
-            event_type="uretos.connectorbox.event.pairing_failed",
-            source=SOURCE,
-            data={"reason": f"Missing required fields: {missing}"},
-            tenant_id="system",
-            messagetype="event",
-            correlation_id=correlation_id,
+            event_type=f"uretos.connectorbox.event.{event}", source=SOURCE, data=data, tenant_id=tenant_id,
+            messagetype="event", correlation_id=envelope["correlationid"],
         )
-    else:
-        try:
-            box_info = pair_connector_box(hardware_id=data["hardware_id"])
-            log.info("Connector box '%s' paired (tenant '%s')", box_info["hardware_id"], box_info["tenant_id"])
-            response = build_envelope(
-                event_type="uretos.connectorbox.event.paired",
-                source=SOURCE,
-                data=box_info,
-                tenant_id=box_info["tenant_id"],
-                messagetype="event",
-                correlation_id=correlation_id,
-            )
-        except ConnectorBoxError as exc:
-            log.error("Connector box pairing failed: %s", exc)
-            response = build_envelope(
-                event_type="uretos.connectorbox.event.pairing_failed",
-                source=SOURCE,
-                data={"reason": str(exc)},
-                tenant_id="system",
-                messagetype="event",
-                correlation_id=correlation_id,
-            )
-
-    _publish_response(channel, response)
-    channel.basic_ack(delivery_tag=method.delivery_tag)
+        channel.basic_publish(
+            exchange=EXCHANGE, routing_key=response["type"], body=json.dumps(response).encode("utf-8"),
+            properties=pika.BasicProperties(content_type="application/json"),
+        )
+        channel.basic_ack(delivery_tag=method.delivery_tag)
+    return handle
 
 
 def main() -> None:
@@ -157,18 +84,14 @@ def main() -> None:
     connection = pika.BlockingConnection(pika.URLParameters(RABBITMQ_URL))
     channel = connection.channel()
     channel.exchange_declare(exchange=EXCHANGE, exchange_type="topic", durable=True)
-
-    channel.queue_declare(queue=CREATE_QUEUE, durable=True)
-    channel.queue_bind(queue=CREATE_QUEUE, exchange=EXCHANGE, routing_key=CREATE_ROUTING_KEY)
-
-    channel.queue_declare(queue=PAIR_QUEUE, durable=True)
-    channel.queue_bind(queue=PAIR_QUEUE, exchange=EXCHANGE, routing_key=PAIR_ROUTING_KEY)
-
     channel.basic_qos(prefetch_count=1)
-    channel.basic_consume(queue=CREATE_QUEUE, on_message_callback=handle_create)
-    channel.basic_consume(queue=PAIR_QUEUE, on_message_callback=handle_pair)
+    for name in COMMANDS:
+        queue = f"connector-box-command-service.connectorbox.command.{name}"
+        channel.queue_declare(queue=queue, durable=True)
+        channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key=f"uretos.connectorbox.command.{name}")
+        channel.basic_consume(queue=queue, on_message_callback=handler(name))
 
-    log.info("connector-box-command-service listening on '%s' and '%s'", CREATE_ROUTING_KEY, PAIR_ROUTING_KEY)
+    log.info("connector-box-command-service listening for: %s", ", ".join(COMMANDS))
     try:
         channel.start_consuming()
     except KeyboardInterrupt:

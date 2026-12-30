@@ -119,7 +119,6 @@ services:
     environment:
       RABBITMQ_URL: "amqp://uretos_system:uretos_system_dev_pass@rabbitmq:5672/"
       SYSTEM_DB_URL: "postgresql://uretos_system:uretos_system_dev_pass@system-postgres:5432/uretos_system"
-      CONNECTOR_BOX_JWT_SECRET: "uretos_dev_jwt_secret_change_me"
     restart: unless-stopped
     networks:
       - default

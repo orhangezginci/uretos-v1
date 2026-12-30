@@ -84,18 +84,25 @@ print("--- customers and connector boxes")
 for who, title in ((anybody, "without a login"), (admin, "for a customer's admin")):
     refused = [who.call(m, p, b, **forged)[0] for m, p, b in (
         ("GET", "/admin/tenants", None), ("POST", "/admin/tenants", {"tenant_id": "firma-x"}),
-        ("GET", "/admin/connector-boxes", None), ("POST", "/admin/connector-boxes", {"tenant_id": "firma-a"}))]
-    check(refused == [401 if who is anybody else 403] * 4, f"closed {title}", refused)
+        ("GET", "/admin/connector-boxes", None), ("POST", "/admin/connector-boxes", {"tenant_id": "firma-a"}),
+        ("PATCH", "/admin/connector-boxes/x", {"blocked": True}), ("POST", "/admin/connector-boxes/x/pairing", {"mac_address": "x"}))]
+    check(refused == [401 if who is anybody else 403] * 6, f"closed {title}", refused)
 status, answer = root.call("GET", "/admin/tenants")
 check(status == 200 and {t["tenant_id"] for t in answer["tenants"]} == {"firma-a", "firma-b"}, "super_admin sees all customers", answer)
 check("postgres" not in json.dumps(answer), "without their databases")
 check(root.call("POST", "/admin/tenants", {"tenant_id": "system"})[1].get("error") == "'system' is reserved.", "the reason of a failure is passed on")
 box = {"tenant_id": "firma-a", "hardware_id": "box-a", "mac_address": "AA:BB:CC:DD:EE:01"}
 status, answer = root.call("POST", "/admin/connector-boxes", box)
-check(status == 201 and set(answer["connector_box"]) == {"box_id", "tenant_id", "hardware_id", "status"}, "box created, its pairing token stays inside", answer)
+check(status == 201 and set(answer["connector_box"]) == {"box_id", "tenant_id", "hardware_id", "status"}, "box created", answer)
+box_a = answer["connector_box"]["box_id"]
 check(code(root.call("POST", "/admin/connector-boxes", box)) == (400, "box_not_created"), "the same box twice is refused")
 check(code(root.call("POST", "/admin/connector-boxes", {**box, "tenant_id": "firma-x"})) == (400, "box_not_created"), "so is a box of an unknown customer")
 check(code(root.call("POST", "/admin/connector-boxes", {"tenant_id": "firma-a"})) == (400, "invalid_request"), "and one without an ID")
+check(code(root.call("POST", "/admin/connector-boxes", {**box, "hardware_id": "box-x", "mac_address": "AA:BB"})) == (400, "invalid_mac"), "and one with half a MAC address")
+check(code(root.call("PATCH", "/admin/connector-boxes/nonsense", {"blocked": True})) == (404, "box_not_found"), "an unknown box cannot be blocked")
+check(code(root.call("PATCH", f"/admin/connector-boxes/{box_a}", {"blocked": "yes"})) == (400, "invalid_request"), "only true or false")
+check(code(root.call("PATCH", f"/admin/connector-boxes/{box_a}", {"tenant_id": "firma-b"})) == (400, "invalid_request"), "a box cannot be moved to another customer")
+check(code(root.call("POST", f"/admin/connector-boxes/{box_a}/pairing", {"mac_address": "nonsense"})) == (400, "invalid_mac"), "pairing needs a MAC address")
 
 
 def operator(*command):
@@ -224,6 +231,18 @@ next(b for b in panel.button if b.label == "Suggest").click().run()
 panel.text_input(key="mac_address").input("AA:BB:CC:DD:EE:99")
 submit("Create connector box")
 check("pairs itself" in texts() and any(i.startswith("firma-c-") for i in panel.dataframe[0].value["Hardware ID"]), "connector box created", texts())
+check(list(panel.dataframe[0].value["Status"]).count("Waiting for first start") == 2, "and waits for its first start", texts())
+box_c = next(s for s in panel.selectbox if s.label == "Connector box").value
+panel.button(key="block_box").click().run()
+check("is blocked." in texts() and "Blocked" in list(panel.dataframe[0].value["Status"]), "box blocked", texts())
+panel.button(key="unblock_box").click().run()
+check("is active again." in texts() and "Blocked" not in list(panel.dataframe[0].value["Status"]), "and unblocked", texts())
+panel.text_input(key=f"mac_{box_c}").input("aa-bb-cc-dd-ee-01")
+submit("Allow pairing")
+check("Another box already has this MAC address." in texts(), "a MAC address of another box is refused", texts())
+panel.text_input(key=f"mac_{box_c}").input("aa-bb-cc-dd-ee-98")
+submit("Allow pairing")
+check("can pair again." in texts() and "AA:BB:CC:DD:EE:98" in list(panel.dataframe[0].value["MAC address"]), "a replaced box may pair again", texts())
 
 print("--- end of the login")
 client = panel.session_state["client"]

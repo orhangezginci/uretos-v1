@@ -40,3 +40,15 @@ def create_box(tenant_id: str, hardware_id: str, mac_address: str) -> dict:
                       "uretos.connectorbox.event.created", "uretos.connectorbox.event.creation_failed",
                       failure_code="box_not_created")
     return {field: created[field] for field in ("box_id", "tenant_id", "hardware_id", "status")}
+
+
+def allow_pairing(box_id: str, mac_address: str) -> dict:
+    """For a replaced or reset box. The old key ends, the machines and their history stay."""
+    return command("uretos.connectorbox.command.reset_pairing", "system", {"box_id": box_id, "mac_address": mac_address},
+                   "uretos.connectorbox.event.pairing_reset", "uretos.connectorbox.event.reset_pairing_failed")
+
+
+def update_box(box_id: str, changes: dict) -> dict:
+    return command("uretos.connectorbox.command.update", "system", {**changes, "box_id": box_id},
+                   "uretos.connectorbox.event.updated", "uretos.connectorbox.event.update_failed",
+                   failure_code="invalid_request")

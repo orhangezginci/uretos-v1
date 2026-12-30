@@ -31,8 +31,8 @@ TENANT = f"{BASE}/tenants/<tenant_id>"
 # error_code -> HTTP status (everything else: 409)
 ERROR_STATUS = {
     "invalid_licence": 400, "invalid_user": 400, "invalid_request": 400,
-    "tenant_not_created": 400, "box_not_created": 400,
-    "tenant_not_found": 404, "licence_not_found": 404, "workplace_not_found": 404, "user_not_found": 404,
+    "tenant_not_created": 400, "box_not_created": 400, "invalid_mac": 400,
+    "tenant_not_found": 404, "box_not_found": 404, "licence_not_found": 404, "workplace_not_found": 404, "user_not_found": 404,
 }
 
 app = Flask(__name__)
@@ -122,6 +122,16 @@ def list_boxes():
 @app.route(f"{BASE}/connector-boxes", methods=["POST"])
 def create_box():
     return jsonify({"connector_box": operations.create_box(**_texts("tenant_id", "hardware_id", "mac_address"))}), 201
+
+
+@app.route(f"{BASE}/connector-boxes/<box_id>", methods=["PATCH"])
+def update_box(box_id: str):
+    return jsonify({"connector_box": operations.update_box(box_id, _body(("blocked",)))})
+
+
+@app.route(f"{BASE}/connector-boxes/<box_id>/pairing", methods=["POST"])
+def allow_pairing(box_id: str):
+    return jsonify({"connector_box": operations.allow_pairing(box_id, **_texts("mac_address"))})
 
 
 # --- licences ---------------------------------------------------------------------------------------

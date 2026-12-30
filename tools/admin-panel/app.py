@@ -206,6 +206,32 @@ def suggest_hardware_id():
     state.hardware_id = f"{state.customer}-{datetime.now(timezone.utc):%Y%m%d}-{suffix}"
 
 
+def box_status(box):
+    return "Blocked" if box["blocked"] else "Paired" if box["status"] == "paired" else "Waiting for first start"
+
+
+def change_box(client, boxes, tenant_id):
+    st.subheader("Change a connector box")
+    box_id = st.selectbox("Connector box", list(boxes), format_func=lambda b: boxes[b]["hardware_id"], key=f"box_{tenant_id}")
+    box, name = boxes[box_id], boxes[box_id]["hardware_id"]
+    with st.container(horizontal=True):
+        with st.popover("Pair again", icon=":material/restart_alt:"):
+            st.markdown(f"For a replaced or reset box. The box that uses **{name}** now is no longer accepted. "
+                        "The new one pairs itself when it starts. Machines and history stay.")
+            with st.form("pair_again"):
+                mac_address = st.text_input("MAC address of the box", box["mac_address"], key=f"mac_{box_id}")
+                if st.form_submit_button("Allow pairing"):
+                    run(client.allow_pairing, box_id, mac_address, notice=f"{name} can pair again.")
+        if box["blocked"]:
+            if st.button("Unblock box", icon=":material/lock_open:", key="unblock_box"):
+                run(client.update_box, box_id, blocked=False, notice=f"{name} is active again.")
+        else:
+            with st.popover("Block box", icon=":material/lock:"):
+                st.markdown(f"uretOS no longer accepts anything from **{name}**.")
+                if st.button("Block now", key="block_box"):
+                    run(client.update_box, box_id, blocked=True, notice=f"{name} is blocked.")
+
+
 def boxes_section(client):
     tenant_id = choose_customer(client)
     if tenant_id:
@@ -220,10 +246,13 @@ def boxes_section(client):
     st.subheader("Connector boxes")
     boxes = client.boxes()
     if boxes:
-        st.dataframe([{"Hardware ID": b["hardware_id"], "Customer": b["tenant_id"], "Status": b["status"]} for b in boxes],
-                     hide_index=True, alt="Connector boxes")
+        st.dataframe([{"Hardware ID": b["hardware_id"], "Customer": b["tenant_id"], "MAC address": b["mac_address"],
+                       "Status": box_status(b)} for b in boxes], hide_index=True, alt="Connector boxes")
     else:
         st.caption("No connector boxes yet.")
+    own = {b["box_id"]: b for b in boxes if b["tenant_id"] == tenant_id}
+    if own:
+        change_box(client, own, tenant_id)
 
 
 SECTIONS = {"Customers": customers_section, "Licences": licences_section, "Users": users_section,
